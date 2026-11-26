@@ -475,6 +475,29 @@ impl Population {
                 .map(|x| x as f64)
                 .collect();
         }
+        // Dense copy of the columns this population uses: scoring then reads a
+        // vector instead of hashing one key per (sample, feature) cell.
+        // Not worth it for a lone model, nor when the population reads fewer cells
+        // than there are features to index.
+        let cells_read: usize = self
+            .individuals
+            .iter()
+            .map(|i| i.features.len())
+            .sum::<usize>()
+            * data.sample_len;
+        let dense = if gpu_assay.is_none()
+            && self.individuals.len() > 1
+            && cells_read >= data.feature_len
+        {
+            let used: std::collections::BTreeSet<usize> = self
+                .individuals
+                .iter()
+                .flat_map(|i| i.features.keys().copied())
+                .collect();
+            Some(data.dense_cells(&used.into_iter().collect::<Vec<usize>>()))
+        } else {
+            None
+        };
         self.individuals
             .par_iter_mut()
             .enumerate()
@@ -483,7 +506,10 @@ impl Population {
                 if let Some(_assay) = gpu_assay {
                     scores = all_scores[n * data.sample_len..(n + 1) * data.sample_len].to_vec();
                 } else {
-                    scores = i.evaluate(data)
+                    scores = match dense.as_ref() {
+                        Some(dense) => i.evaluate_with_x(data, dense),
+                        None => i.evaluate(data),
+                    }
                 }
                 let penalties = match param.general.fit {
                     FitFunction::sensitivity => Some([param.general.fr_penalty, 1.0]),

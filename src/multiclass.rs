@@ -103,6 +103,12 @@ pub struct MulticlassMetrics {
     pub confusion: Vec<Vec<usize>>,
     /// Mean AUC of the sub-models, each on the samples of its own binary problem.
     pub mean_submodel_auc: f64,
+    /// AUC of each sub-model on the samples of its own binary problem.
+    #[serde(default)]
+    pub submodel_auc: Vec<f64>,
+    /// Accuracy of each sub-model on the samples of its own binary problem.
+    #[serde(default)]
+    pub submodel_accuracy: Vec<f64>,
     /// Number of labelled samples used.
     pub n: usize,
 }
@@ -166,6 +172,8 @@ pub fn compute_metrics(predicted: &[usize], y: &[f64], n_classes: usize) -> Mult
         precision,
         confusion,
         mean_submodel_auc: 0.0,
+        submodel_auc: Vec::new(),
+        submodel_accuracy: Vec::new(),
         n,
     }
 }
@@ -356,8 +364,12 @@ impl MulticlassModel {
     /// Predicted class code for every sample of `data`.
     pub fn predict(&self, data: &Data) -> Vec<usize> {
         let margins: Vec<Vec<f64>> = self.submodels.iter().map(|s| s.margins(data)).collect();
+        self.aggregate_margins(&margins)
+    }
+
+    fn aggregate_margins(&self, margins: &[Vec<f64>]) -> Vec<usize> {
         aggregate(
-            &margins,
+            margins,
             &self.pairs(),
             self.n_classes(),
             self.aggregation,
@@ -366,17 +378,42 @@ impl MulticlassModel {
     }
 
     /// Metrics of the model on multiclass `data`.
+    ///
+    /// Each sub-model is scored once on all samples; its own AUC and accuracy are
+    /// then taken over the samples of its binary problem only.
     pub fn evaluate(&self, data: &Data) -> MulticlassMetrics {
-        let predicted = self.predict(data);
+        let margins: Vec<Vec<f64>> = self.submodels.iter().map(|s| s.margins(data)).collect();
+        let predicted = self.aggregate_margins(&margins);
         let mut metrics = compute_metrics(&predicted, &data.y, self.n_classes());
-        let aucs: Vec<f64> = self
-            .submodels
+        for (s, m) in self.submodels.iter().zip(margins.iter()) {
+            let (mut values, mut labels) = (Vec::new(), Vec::new());
+            for (i, &y) in data.y.iter().enumerate() {
+                let label = if y == s.positive as f64 {
+                    1.0
+                } else if y >= 0.0 && s.negative.map_or(true, |neg| y == neg as f64) {
+                    0.0
+                } else {
+                    continue;
+                };
+                values.push(m[i]);
+                labels.push(label);
+            }
+            let correct = values
+                .iter()
+                .zip(labels.iter())
+                .filter(|(v, l)| (**v >= 0.0) == (**l == 1.0))
+                .count();
+            metrics
+                .submodel_auc
+                .push(crate::utils::compute_auc_from_value(&values, &labels));
+            metrics
+                .submodel_accuracy
+                .push(correct as f64 / values.len().max(1) as f64);
+        }
+        let aucs: Vec<f64> = metrics
+            .submodel_auc
             .iter()
-            .map(|s| {
-                let view = binary_view(data, s.positive, s.negative);
-                let margins = s.margins(&view);
-                crate::utils::compute_auc_from_value(&margins, &view.y)
-            })
+            .copied()
             .filter(|auc| auc.is_finite())
             .collect();
         if !aucs.is_empty() {
@@ -525,11 +562,14 @@ pub fn run_multiclass_on_data(
 
     let mut sub_experiments = Vec::with_capacity(pairs.len());
     let mut submodels = Vec::with_capacity(pairs.len());
+    let (mut view_time, mut train_time) = (0.0f64, 0.0f64);
     for (s, &(positive, negative)) in pairs.iter().enumerate() {
+        let step = std::time::Instant::now();
         let view = binary_view(&data, positive, negative);
         let view_test = test_data
             .as_ref()
             .map(|td| binary_view(td, positive, negative));
+        view_time += step.elapsed().as_secs_f64();
         info!(
             "Multiclass sub-model {}/{}: {} vs {} ({} samples)",
             s + 1,
@@ -539,7 +579,9 @@ pub fn run_multiclass_on_data(
             view.sample_len
         );
         let sub = sub_param(param, &view.classes);
+        let step = std::time::Instant::now();
         let exp = crate::run_on_data(view, view_test, &sub, running.clone());
+        train_time += step.elapsed().as_secs_f64();
 
         let mut individual = exp
             .final_population
@@ -576,8 +618,15 @@ pub fn run_multiclass_on_data(
         class_priors,
         submodels,
     };
+    let step = std::time::Instant::now();
     let train_metrics = model.evaluate(&data);
     let test_metrics = test_data.as_ref().map(|td| model.evaluate(td));
+    info!(
+        "Multiclass timing: views {:.2}s, sub-model training {:.2}s, aggregation and metrics {:.2}s",
+        view_time,
+        train_time,
+        step.elapsed().as_secs_f64()
+    );
 
     let git_hash = option_env!("GPREDOMICS_GIT_SHA").unwrap_or("unknown");
     MulticlassExperiment {
@@ -664,7 +713,7 @@ impl MulticlassExperiment {
         }
 
         text.push_str("\nSub-models (score >= threshold predicts the first class)\n");
-        for s in &model.submodels {
+        for (idx, s) in model.submodels.iter().enumerate() {
             let negative = s
                 .negative
                 .map(|c| model.classes[c].clone())
@@ -684,12 +733,28 @@ impl MulticlassExperiment {
                 })
                 .collect();
             terms.sort();
+            let test = self
+                .test_metrics
+                .as_ref()
+                .map(|m| {
+                    format!(
+                        " test_auc={:.3} test_accuracy={:.3}",
+                        m.submodel_auc[idx], m.submodel_accuracy[idx]
+                    )
+                })
+                .unwrap_or_default();
+            let (train_auc, train_acc) = (
+                self.train_metrics.submodel_auc[idx],
+                self.train_metrics.submodel_accuracy[idx],
+            );
             text.push_str(&format!(
-                "  {} vs {}: k={} train_auc={:.3} threshold={:.4}  [{}]\n",
+                "  {} vs {}: k={} train_auc={:.3} train_accuracy={:.3}{} threshold={:.4}  [{}]\n",
                 model.classes[s.positive],
                 negative,
                 s.individual.k,
-                s.individual.cls.auc,
+                train_auc,
+                train_acc,
+                test,
                 s.individual.cls.threshold,
                 terms.join(" ")
             ));

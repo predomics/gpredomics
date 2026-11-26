@@ -95,6 +95,23 @@ impl Default for ClassificationMetrics {
     }
 }
 
+/// Read access to the cells of a feature matrix.
+///
+/// Scoring only needs "the value of this feature for this sample, if stored".
+/// The sparse map of [`Data`] provides it, and so does [`crate::data::DenseCells`],
+/// a per-feature dense copy that avoids one hash lookup per cell.
+pub trait Cells {
+    /// The stored value of `feature` for `sample`, or `None` when absent.
+    fn cell(&self, sample: usize, feature: usize) -> Option<&f64>;
+}
+
+impl Cells for HashMap<(usize, usize), f64> {
+    #[inline]
+    fn cell(&self, sample: usize, feature: usize) -> Option<&f64> {
+        self.get(&(sample, feature))
+    }
+}
+
 /// Mathematical model with a set of variables and their corresponding signs
 #[derive(Clone, Serialize, Deserialize, PartialEq)]
 pub struct Individual {
@@ -1035,7 +1052,7 @@ impl Individual {
     /// in a clone of `d.X` and re-evaluates without touching the rest of `Data`.
     /// Calling [`evaluate_from_features`] directly would panic for `ZSCORE_TYPE`
     /// because it has no access to the per-feature stats.
-    pub fn evaluate_with_x(&self, d: &Data, x: &HashMap<(usize, usize), f64>) -> Vec<f64> {
+    pub fn evaluate_with_x<C: Cells + ?Sized>(&self, d: &Data, x: &C) -> Vec<f64> {
         if self.data_type == ZSCORE_TYPE {
             return self.evaluate_zscore(x, d.sample_len, &d.feature_means, &d.feature_stds);
         }
@@ -1067,11 +1084,7 @@ impl Individual {
     /// # let sample_len = 10;
     /// let scores = individual.evaluate_from_features(&X, sample_len);
     /// ```
-    pub fn evaluate_from_features(
-        &self,
-        X: &HashMap<(usize, usize), f64>,
-        sample_len: usize,
-    ) -> Vec<f64> {
+    pub fn evaluate_from_features<C: Cells + ?Sized>(&self, X: &C, sample_len: usize) -> Vec<f64> {
         match self.data_type {
             RAW_TYPE => self.evaluate_raw(X, sample_len),
             PREVALENCE_TYPE => self.evaluate_prevalence(X, sample_len),
@@ -1101,7 +1114,7 @@ impl Individual {
     /// # let sample_len = 10;
     /// let scores = individual.evaluate_raw(&X, sample_len);
     /// ```
-    fn evaluate_raw(&self, X: &HashMap<(usize, usize), f64>, sample_len: usize) -> Vec<f64> {
+    fn evaluate_raw<C: Cells + ?Sized>(&self, X: &C, sample_len: usize) -> Vec<f64> {
         let mut score = vec![0.0; sample_len];
 
         // BTreeMap iterates in sorted key order — deterministic accumulation
@@ -1110,7 +1123,7 @@ impl Individual {
             for (&feature_index, &coef) in &self.features {
                 let part = if coef > 0 { 0 } else { 1 };
                 for sample in 0..sample_len {
-                    r[sample][part] += X.get(&(sample, feature_index)).unwrap_or(&0.0);
+                    r[sample][part] += X.cell(sample, feature_index).unwrap_or(&0.0);
                 }
             }
             for sample in 0..sample_len {
@@ -1125,7 +1138,7 @@ impl Individual {
             let mut neg_sums = vec![0.0; sample_len];
             for (&feature_index, &coef) in &self.features {
                 for sample in 0..sample_len {
-                    let v = *X.get(&(sample, feature_index)).unwrap_or(&0.0);
+                    let v = *X.cell(sample, feature_index).unwrap_or(&0.0);
                     match coef {
                         1 => pos_sums[sample] += v,
                         -1 => neg_sums[sample] += v,
@@ -1146,7 +1159,7 @@ impl Individual {
             for (&feature_index, &coef) in &self.features {
                 let x_coef = coef as f64;
                 for sample in 0..sample_len {
-                    score[sample] += X.get(&(sample, feature_index)).unwrap_or(&0.0) * x_coef;
+                    score[sample] += X.cell(sample, feature_index).unwrap_or(&0.0) * x_coef;
                 }
             }
         }
@@ -1174,7 +1187,7 @@ impl Individual {
     /// # let sample_len = 10;
     /// let scores = individual.evaluate_prevalence(&X, sample_len);
     /// ```
-    fn evaluate_prevalence(&self, X: &HashMap<(usize, usize), f64>, sample_len: usize) -> Vec<f64> {
+    fn evaluate_prevalence<C: Cells + ?Sized>(&self, X: &C, sample_len: usize) -> Vec<f64> {
         let mut score = vec![0.0; sample_len];
 
         if self.language == RATIO_LANG {
@@ -1183,7 +1196,7 @@ impl Individual {
                 let part = if coef > 0 { 0 } else { 1 };
                 for sample in 0..sample_len {
                     r[sample][part] +=
-                        if X.get(&(sample, feature_index)).unwrap_or(&0.0) > &self.epsilon {
+                        if X.cell(sample, feature_index).unwrap_or(&0.0) > &self.epsilon {
                             1.0
                         } else {
                             0.0
@@ -1202,7 +1215,7 @@ impl Individual {
             let mut neg_sums = vec![0.0; sample_len];
             for (&feature_index, &coef) in &self.features {
                 for sample in 0..sample_len {
-                    let v = if X.get(&(sample, feature_index)).unwrap_or(&0.0) > &self.epsilon {
+                    let v = if X.cell(sample, feature_index).unwrap_or(&0.0) > &self.epsilon {
                         1.0
                     } else {
                         0.0
@@ -1228,7 +1241,7 @@ impl Individual {
                 let x_coef = coef as f64;
                 for sample in 0..sample_len {
                     score[sample] +=
-                        if X.get(&(sample, feature_index)).unwrap_or(&0.0) > &self.epsilon {
+                        if X.cell(sample, feature_index).unwrap_or(&0.0) > &self.epsilon {
                             1.0
                         } else {
                             0.0
@@ -1261,7 +1274,7 @@ impl Individual {
     /// # let sample_len = 10;
     /// let scores = individual.evaluate_log(&X, sample_len);
     /// ```
-    fn evaluate_log(&self, X: &HashMap<(usize, usize), f64>, sample_len: usize) -> Vec<f64> {
+    fn evaluate_log<C: Cells + ?Sized>(&self, X: &C, sample_len: usize) -> Vec<f64> {
         let mut score = vec![0.0; sample_len];
 
         if self.language == RATIO_LANG {
@@ -1269,7 +1282,7 @@ impl Individual {
             for (&feature_index, &coef) in &self.features {
                 let part = if coef > 0 { 0 } else { 1 };
                 for sample in 0..sample_len {
-                    if let Some(val) = X.get(&(sample, feature_index)) {
+                    if let Some(val) = X.cell(sample, feature_index) {
                         r[sample][part] += (val / self.epsilon).ln() * coef.unsigned_abs() as f64;
                     }
                 }
@@ -1286,7 +1299,7 @@ impl Individual {
             let mut neg_sums = vec![0.0; sample_len];
             for (&feature_index, &coef) in &self.features {
                 for sample in 0..sample_len {
-                    if let Some(v) = X.get(&(sample, feature_index)) {
+                    if let Some(v) = X.cell(sample, feature_index) {
                         match coef {
                             1 => pos_sums[sample] += (v / self.epsilon).ln(),
                             -1 => neg_sums[sample] += (v / self.epsilon).ln(),
@@ -1308,7 +1321,7 @@ impl Individual {
             for (&feature_index, &coef) in &self.features {
                 let x_coef = coef as f64;
                 for sample in 0..sample_len {
-                    if let Some(val) = X.get(&(sample, feature_index)) {
+                    if let Some(val) = X.cell(sample, feature_index) {
                         score[sample] += (val / self.epsilon).ln() * x_coef;
                     }
                 }
@@ -1327,9 +1340,9 @@ impl Individual {
     /// * `sample_len` - Number of samples
     /// * `feature_means` - Per-feature mean from training data
     /// * `feature_stds` - Per-feature std from training data
-    fn evaluate_zscore(
+    fn evaluate_zscore<C: Cells + ?Sized>(
         &self,
-        X: &HashMap<(usize, usize), f64>,
+        X: &C,
         sample_len: usize,
         feature_means: &HashMap<usize, f64>,
         feature_stds: &HashMap<usize, f64>,
@@ -1350,7 +1363,7 @@ impl Individual {
                 let std = *feature_stds.get(&feature_index).unwrap_or(&1.0);
                 let part = if coef > 0 { 0 } else { 1 };
                 for sample in 0..sample_len {
-                    let v = *X.get(&(sample, feature_index)).unwrap_or(&0.0);
+                    let v = *X.cell(sample, feature_index).unwrap_or(&0.0);
                     r[sample][part] += (v - mean) / std;
                 }
             }
@@ -1368,7 +1381,7 @@ impl Individual {
                 let mean = *feature_means.get(&feature_index).unwrap_or(&0.0);
                 let std = *feature_stds.get(&feature_index).unwrap_or(&1.0);
                 for sample in 0..sample_len {
-                    let v = (*X.get(&(sample, feature_index)).unwrap_or(&0.0) - mean) / std;
+                    let v = (*X.cell(sample, feature_index).unwrap_or(&0.0) - mean) / std;
                     match coef {
                         1 => pos_sums[sample] += v,
                         -1 => neg_sums[sample] += v,
@@ -1390,7 +1403,7 @@ impl Individual {
                 let std = *feature_stds.get(&feature_index).unwrap_or(&1.0);
                 let x_coef = coef as f64;
                 for sample in 0..sample_len {
-                    let v = *X.get(&(sample, feature_index)).unwrap_or(&0.0);
+                    let v = *X.cell(sample, feature_index).unwrap_or(&0.0);
                     score[sample] += ((v - mean) / std) * x_coef;
                 }
             }

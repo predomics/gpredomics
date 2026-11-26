@@ -50,6 +50,30 @@ pub struct SampleAnnotations {
     pub sample_tags: HashMap<usize, Vec<String>>,
 }
 
+/// Dense per-feature copy of part of a feature matrix, for fast repeated scoring.
+///
+/// Built by [`Data::dense_cells`]. Features without a dense column, and every
+/// lookup when no column could be built, fall back to the sparse map, so the
+/// values read are always those of the map.
+pub struct DenseCells<'a> {
+    /// `columns[feature]` holds one value per sample, NaN where the map has no entry.
+    columns: Vec<Option<Vec<f64>>>,
+    fallback: &'a HashMap<(usize, usize), f64>,
+}
+
+impl crate::individual::Cells for DenseCells<'_> {
+    #[inline]
+    fn cell(&self, sample: usize, feature: usize) -> Option<&f64> {
+        match self.columns.get(feature) {
+            Some(Some(column)) => column.get(sample).filter(|v| !v.is_nan()),
+            _ => self.fallback.get(&(sample, feature)),
+        }
+    }
+}
+
+/// Largest number of cells (samples x features) copied into dense columns.
+const DENSE_CELLS_MAX: usize = 32_000_000;
+
 /// Label given to unlabelled samples in multiclass data (see [`Data::multiclass`]).
 pub const UNKNOWN_CLASS: f64 = -1.0;
 
@@ -146,6 +170,58 @@ impl Data {
             && self.feature_len == other.feature_len
             && self.classes == other.classes
             && self.multiclass == other.multiclass
+    }
+
+    /// Dense columns for `features`, to score many models on the same data.
+    ///
+    /// Building costs at most one map lookup per requested cell, or one pass over
+    /// the stored values when that is cheaper, so it pays off as soon as a feature
+    /// is used by two models. When the copy would exceed [`DENSE_CELLS_MAX`] cells no
+    /// column is built, and a feature holding a NaN (the marker for "absent") gets
+    /// none either: those lookups go to the map.
+    pub fn dense_cells(&self, features: &[usize]) -> DenseCells<'_> {
+        let mut columns: Vec<Option<Vec<f64>>> = vec![None; self.feature_len];
+        let cells = features.len().saturating_mul(self.sample_len);
+        if cells > 0 && cells <= DENSE_CELLS_MAX {
+            let mut with_nan: Vec<usize> = Vec::new();
+            for &feature in features {
+                if feature < self.feature_len {
+                    columns[feature] = Some(vec![f64::NAN; self.sample_len]);
+                }
+            }
+            if cells <= self.X.len() {
+                for &feature in features {
+                    if let Some(Some(column)) = columns.get_mut(feature) {
+                        for (sample, slot) in column.iter_mut().enumerate() {
+                            if let Some(value) = self.X.get(&(sample, feature)) {
+                                *slot = *value;
+                                if value.is_nan() {
+                                    with_nan.push(feature);
+                                }
+                            }
+                        }
+                    }
+                }
+            } else {
+                for (&(sample, feature), &value) in self.X.iter() {
+                    if sample < self.sample_len {
+                        if let Some(Some(column)) = columns.get_mut(feature) {
+                            column[sample] = value;
+                            if value.is_nan() {
+                                with_nan.push(feature);
+                            }
+                        }
+                    }
+                }
+            }
+            for feature in with_nan {
+                columns[feature] = None;
+            }
+        }
+        DenseCells {
+            columns,
+            fallback: &self.X,
+        }
     }
 
     /// Number of real classes: `classes.len()` for multiclass data, 2 otherwise.
@@ -1501,10 +1577,27 @@ impl Data {
     /// ```
     pub fn subset(&self, samples: Vec<usize>) -> Data {
         let mut X: HashMap<(usize, usize), f64> = HashMap::new();
-        for (new_sample, sample) in samples.iter().enumerate() {
-            for feature in 0..self.feature_len {
-                if self.X.contains_key(&(*sample, feature)) {
-                    X.insert((new_sample, feature), self.X[&(*sample, feature)]);
+        if samples.len().saturating_mul(self.feature_len) <= self.X.len() {
+            // Few cells requested: probe each (sample, feature) cell.
+            for (new_sample, sample) in samples.iter().enumerate() {
+                for feature in 0..self.feature_len {
+                    if let Some(value) = self.X.get(&(*sample, feature)) {
+                        X.insert((new_sample, feature), *value);
+                    }
+                }
+            }
+        } else {
+            // Sparse matrix: one pass over the stored values is cheaper than probing
+            // every cell. A sample may be requested several times (bootstrap).
+            let mut new_positions: HashMap<usize, Vec<usize>> = HashMap::new();
+            for (new_sample, sample) in samples.iter().enumerate() {
+                new_positions.entry(*sample).or_default().push(new_sample);
+            }
+            for (&(sample, feature), &value) in self.X.iter() {
+                if let Some(positions) = new_positions.get(&sample) {
+                    for &new_sample in positions {
+                        X.insert((new_sample, feature), value);
+                    }
                 }
             }
         }
@@ -4492,6 +4585,92 @@ mod multiclass_tests {
         assert!(!data.multiclass);
         assert_eq!(data.y, vec![0.0, 2.0, 1.0]);
         assert_eq!(data.n_classes(), 2);
+    }
+
+    #[test]
+    fn subset_gives_the_same_matrix_on_both_code_paths() {
+        // Sparse 6 x 5 matrix: 7 stored values out of 30 cells.
+        let mut data = Data::new();
+        data.feature_len = 5;
+        data.sample_len = 6;
+        data.features = (0..5).map(|f| format!("f{}", f)).collect();
+        data.samples = (0..6).map(|i| format!("s{}", i)).collect();
+        data.y = vec![0., 1., 0., 1., 0., 1.];
+        for (cell, value) in [
+            ((0, 0), 1.0),
+            ((0, 3), 2.0),
+            ((2, 1), 3.0),
+            ((3, 4), 4.0),
+            ((4, 0), 5.0),
+            ((5, 2), 6.0),
+            ((5, 4), 7.0),
+        ] {
+            data.X.insert(cell, value);
+        }
+        let expected = |samples: &[usize]| {
+            let mut x = HashMap::new();
+            for (new, old) in samples.iter().enumerate() {
+                for f in 0..5 {
+                    if let Some(v) = data.X.get(&(*old, f)) {
+                        x.insert((new, f), *v);
+                    }
+                }
+            }
+            x
+        };
+        // One sample: 5 cells <= 7 stored values, probing path.
+        // Others (with a repeated sample): pass over the stored values.
+        for samples in [vec![5], vec![5, 0, 5, 3], vec![0, 1, 2, 3, 4, 5], vec![]] {
+            let sub = data.subset(samples.clone());
+            assert_eq!(sub.X, expected(&samples), "samples {:?}", samples);
+            assert_eq!(sub.sample_len, samples.len());
+        }
+    }
+
+    #[test]
+    fn dense_cells_read_the_same_values_as_the_map() {
+        use crate::individual::Cells;
+        let mut data = Data::new();
+        data.feature_len = 4;
+        data.sample_len = 3;
+        for (cell, value) in [((0, 0), 1.5), ((2, 0), 0.0), ((1, 2), -3.0), ((2, 3), 7.0)] {
+            data.X.insert(cell, value);
+        }
+        // Feature 3 has no dense column and feature 9 does not exist: both fall back.
+        for features in [vec![0, 1, 2], vec![0], vec![0, 1, 2, 3], vec![]] {
+            let dense = data.dense_cells(&features);
+            for sample in 0..4 {
+                for feature in 0..10 {
+                    assert_eq!(
+                        dense.cell(sample, feature),
+                        data.X.get(&(sample, feature)),
+                        "features {:?} cell ({}, {})",
+                        features,
+                        sample,
+                        feature
+                    );
+                }
+            }
+        }
+        // A stored zero stays distinct from an absent cell.
+        assert_eq!(data.dense_cells(&[0]).cell(2, 0), Some(&0.0));
+        assert_eq!(data.dense_cells(&[0]).cell(1, 0), None);
+    }
+
+    #[test]
+    fn dense_cells_fall_back_when_the_matrix_holds_nan() {
+        use crate::individual::Cells;
+        let mut data = Data::new();
+        data.feature_len = 1;
+        data.sample_len = 2;
+        data.feature_len = 2;
+        data.X.insert((0, 0), f64::NAN);
+        data.X.insert((1, 1), 4.0);
+        let dense = data.dense_cells(&[0, 1]);
+        assert!(dense.cell(0, 0).unwrap().is_nan());
+        assert_eq!(dense.cell(1, 0), None);
+        assert_eq!(dense.cell(1, 1), Some(&4.0));
+        assert_eq!(dense.cell(0, 1), None);
     }
 
     #[test]
