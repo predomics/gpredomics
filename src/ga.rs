@@ -718,6 +718,9 @@ pub fn cross_over(
         all_features.sort_unstable();
         all_features.dedup();
 
+        // Genes are gathered in feature order and the map is built in one go,
+        // which is cheaper than one tree insertion per gene.
+        let mut genes: Vec<(usize, i8)> = Vec::with_capacity(all_features.len());
         for &feature in &all_features {
             let (parent, parent_lang) = if rng.gen_bool(0.5) {
                 (p1, p1.language)
@@ -731,9 +734,10 @@ pub fn cross_over(
                 } else {
                     val
                 };
-                child.features.insert(feature, converted_val);
+                genes.push((feature, converted_val));
             }
         }
+        child.features = genes.into_iter().collect();
 
         child.count_k();
         child.parents = Some(vec![p1.hash, p2.hash]);

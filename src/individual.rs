@@ -103,6 +103,20 @@ impl Default for ClassificationMetrics {
 pub trait Cells {
     /// The stored value of `feature` for `sample`, or `None` when absent.
     fn cell(&self, sample: usize, feature: usize) -> Option<&f64>;
+
+    /// All the values of `feature`, one per sample, with NaN where absent, when
+    /// such a dense column is available. Lets scoring run a plain loop over a slice.
+    fn column(&self, _feature: usize) -> Option<&[f64]> {
+        None
+    }
+}
+
+/// The dense column of `feature` if it covers `sample_len` samples.
+#[inline]
+fn dense_column<C: Cells + ?Sized>(X: &C, feature: usize, sample_len: usize) -> Option<&[f64]> {
+    X.column(feature)
+        .filter(|column| column.len() >= sample_len)
+        .map(|column| &column[..sample_len])
 }
 
 impl Cells for HashMap<(usize, usize), f64> {
@@ -1158,6 +1172,12 @@ impl Individual {
         } else {
             for (&feature_index, &coef) in &self.features {
                 let x_coef = coef as f64;
+                if let Some(column) = dense_column(X, feature_index, sample_len) {
+                    for (s, &v) in score.iter_mut().zip(column) {
+                        *s += if v.is_nan() { 0.0 } else { v } * x_coef;
+                    }
+                    continue;
+                }
                 for sample in 0..sample_len {
                     score[sample] += X.cell(sample, feature_index).unwrap_or(&0.0) * x_coef;
                 }
@@ -1239,6 +1259,13 @@ impl Individual {
         } else {
             for (&feature_index, &coef) in &self.features {
                 let x_coef = coef as f64;
+                if let Some(column) = dense_column(X, feature_index, sample_len) {
+                    for (s, &v) in score.iter_mut().zip(column) {
+                        let v = if v.is_nan() { 0.0 } else { v };
+                        *s += if v > self.epsilon { 1.0 } else { 0.0 } * x_coef;
+                    }
+                    continue;
+                }
                 for sample in 0..sample_len {
                     score[sample] +=
                         if X.cell(sample, feature_index).unwrap_or(&0.0) > &self.epsilon {
@@ -1320,6 +1347,14 @@ impl Individual {
         } else {
             for (&feature_index, &coef) in &self.features {
                 let x_coef = coef as f64;
+                if let Some(column) = dense_column(X, feature_index, sample_len) {
+                    for (s, &v) in score.iter_mut().zip(column) {
+                        if !v.is_nan() {
+                            *s += (v / self.epsilon).ln() * x_coef;
+                        }
+                    }
+                    continue;
+                }
                 for sample in 0..sample_len {
                     if let Some(val) = X.cell(sample, feature_index) {
                         score[sample] += (val / self.epsilon).ln() * x_coef;
@@ -1402,6 +1437,13 @@ impl Individual {
                 let mean = *feature_means.get(&feature_index).unwrap_or(&0.0);
                 let std = *feature_stds.get(&feature_index).unwrap_or(&1.0);
                 let x_coef = coef as f64;
+                if let Some(column) = dense_column(X, feature_index, sample_len) {
+                    for (s, &v) in score.iter_mut().zip(column) {
+                        let v = if v.is_nan() { 0.0 } else { v };
+                        *s += ((v - mean) / std) * x_coef;
+                    }
+                    continue;
+                }
                 for sample in 0..sample_len {
                     let v = *X.cell(sample, feature_index).unwrap_or(&0.0);
                     score[sample] += ((v - mean) / std) * x_coef;
@@ -8050,5 +8092,85 @@ mod cls_refactor_tests {
         assert!(ind.cls.sensitivity >= 0.0 && ind.cls.sensitivity <= 1.0);
         assert!(ind.cls.specificity >= 0.0 && ind.cls.specificity <= 1.0);
         assert!(ind.cls.accuracy >= 0.0 && ind.cls.accuracy <= 1.0);
+    }
+}
+
+#[cfg(test)]
+mod dense_scoring_tests {
+    use super::*;
+    use rand::{Rng, SeedableRng};
+    use rand_chacha::ChaCha8Rng;
+
+    /// Scoring through dense columns must give bit-identical scores to scoring
+    /// through the sparse map, for every data type and language.
+    #[test]
+    fn dense_and_sparse_scoring_agree_bit_for_bit() {
+        let mut rng = ChaCha8Rng::seed_from_u64(7);
+        let (n_samples, n_features) = (37, 25);
+        let mut data = Data::new();
+        data.sample_len = n_samples;
+        data.feature_len = n_features;
+        for sample in 0..n_samples {
+            for feature in 0..n_features {
+                // About 40% of the cells are absent; a few stored values are zero.
+                let draw: f64 = rng.gen();
+                if draw < 0.4 {
+                    continue;
+                }
+                let value = if draw < 0.45 {
+                    0.0
+                } else {
+                    rng.gen_range(1e-7..1e-2)
+                };
+                data.X.insert((sample, feature), value);
+            }
+        }
+        data.feature_selection = (0..n_features).collect();
+        data.compute_zscore_stats();
+
+        // Feature 24 keeps no dense column, so it exercises the fallback too.
+        let dense_features: Vec<usize> = (0..24).collect();
+        let dense = data.dense_cells(&dense_features);
+
+        for &data_type in &[RAW_TYPE, PREVALENCE_TYPE, LOG_TYPE, ZSCORE_TYPE] {
+            for &language in &[BINARY_LANG, TERNARY_LANG, POW2_LANG, RATIO_LANG] {
+                for _ in 0..20 {
+                    let mut ind = Individual::new();
+                    ind.language = language;
+                    ind.data_type = data_type;
+                    ind.epsilon = 1e-5;
+                    for feature in 0..n_features {
+                        if rng.gen_bool(0.4) {
+                            let coef: i8 = match language {
+                                BINARY_LANG => 1,
+                                POW2_LANG => {
+                                    *[-4i8, -2, -1, 1, 2, 4].get(rng.gen_range(0..6)).unwrap()
+                                }
+                                _ => {
+                                    if rng.gen_bool(0.5) {
+                                        1
+                                    } else {
+                                        -1
+                                    }
+                                }
+                            };
+                            ind.features.insert(feature, coef);
+                        }
+                    }
+                    let sparse: Vec<u64> =
+                        ind.evaluate(&data).iter().map(|v| v.to_bits()).collect();
+                    let fast: Vec<u64> = ind
+                        .evaluate_with_x(&data, &dense)
+                        .iter()
+                        .map(|v| v.to_bits())
+                        .collect();
+                    assert_eq!(
+                        sparse, fast,
+                        "data_type {} language {} features {:?}",
+                        data_type, language, ind.features
+                    );
+                }
+            }
+        }
     }
 }

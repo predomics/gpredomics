@@ -69,6 +69,14 @@ impl crate::individual::Cells for DenseCells<'_> {
             _ => self.fallback.get(&(sample, feature)),
         }
     }
+
+    #[inline]
+    fn column(&self, feature: usize) -> Option<&[f64]> {
+        match self.columns.get(feature) {
+            Some(Some(column)) => Some(column.as_slice()),
+            _ => None,
+        }
+    }
 }
 
 /// Largest number of cells (samples x features) copied into dense columns.
