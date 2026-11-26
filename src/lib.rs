@@ -100,7 +100,6 @@ use rand::prelude::*;
 use rand_chacha::ChaCha8Rng;
 
 use log::{debug, error, info, warn};
-use param::FitFunction;
 
 use std::sync::atomic::AtomicBool;
 use std::sync::Arc;
@@ -304,13 +303,7 @@ pub fn run(param: &Param, running: Arc<AtomicBool>) -> Experiment {
 
     // Voting
     if param.voting.vote {
-        if matches!(
-            param.general.fit,
-            FitFunction::spearman
-                | FitFunction::pearson
-                | FitFunction::rmse
-                | FitFunction::mutual_information
-        ) {
+        if param.general.is_regression() {
             info!("Voting is not applicable for regression — skipping");
         } else {
             exp.compute_voting();
@@ -479,13 +472,7 @@ pub fn run_on_data(
 
     // Voting
     if param.voting.vote && exp.parameters.general.algo != "mcmc" {
-        if matches!(
-            param.general.fit,
-            FitFunction::spearman
-                | FitFunction::pearson
-                | FitFunction::rmse
-                | FitFunction::mutual_information
-        ) {
+        if param.general.is_regression() {
             info!("Voting is not applicable for regression — skipping");
         } else {
             exp.compute_voting();
@@ -661,13 +648,7 @@ pub fn run_pop_and_data(
 
     // Voting
     if param.voting.vote && exp.parameters.general.algo != "mcmc" {
-        if matches!(
-            param.general.fit,
-            FitFunction::spearman
-                | FitFunction::pearson
-                | FitFunction::rmse
-                | FitFunction::mutual_information
-        ) {
+        if param.general.is_regression() {
             info!("Voting is not applicable for regression — skipping");
         } else {
             exp.compute_voting();

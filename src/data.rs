@@ -1159,13 +1159,7 @@ impl Data {
         self.feature_class = HashMap::new();
 
         // For regression (continuous y), skip statistical test — use all features above prevalence threshold
-        let is_regression = matches!(
-            param.general.fit,
-            crate::param::FitFunction::spearman
-                | crate::param::FitFunction::pearson
-                | crate::param::FitFunction::rmse
-                | crate::param::FitFunction::mutual_information
-        );
+        let is_regression = param.general.is_regression();
 
         if is_regression {
             info!("Regression mode: selecting features by prevalence only (no class-based test)");

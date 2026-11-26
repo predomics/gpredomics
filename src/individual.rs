@@ -560,13 +560,7 @@ impl Individual {
         ci_alpha: f64,
         fit_function: &FitFunction,
     ) -> String {
-        let is_regression = matches!(
-            fit_function,
-            FitFunction::spearman
-                | FitFunction::pearson
-                | FitFunction::rmse
-                | FitFunction::mutual_information
-        );
+        let is_regression = fit_function.is_regression();
 
         if !is_regression {
             return self.display(data, data_to_test, algo, ci_alpha);

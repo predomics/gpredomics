@@ -36,6 +36,32 @@ pub enum FitFunction {
     mutual_information,
 }
 
+impl FitFunction {
+    /// Returns true for the fit functions that score a continuous target
+    /// (spearman, pearson, rmse, mutual_information).
+    pub fn is_regression(&self) -> bool {
+        matches!(
+            self,
+            FitFunction::spearman
+                | FitFunction::pearson
+                | FitFunction::rmse
+                | FitFunction::mutual_information
+        )
+    }
+}
+
+#[derive(Debug, Serialize, Deserialize, Clone, Copy, PartialEq, Eq)]
+#[allow(non_camel_case_types)]
+/// Kind of learning problem the engine is asked to solve
+pub enum TaskType {
+    /// Two-class classification (y coded 0/1)
+    binary,
+    /// Continuous target
+    regression,
+    /// Classification with more than two classes
+    multiclass,
+}
+
 /// Confidence interval methods for Family of Best Models (FBM) selection.
 ///
 /// Different methods provide different trade-offs between coverage probability
@@ -214,6 +240,31 @@ pub struct General {
     pub save_exp: String,
     #[serde(default = "false_default")]
     pub csv_report: bool,
+    /// Learning task. When absent it is inferred from `fit`
+    /// (regression fit functions imply regression, anything else binary).
+    #[serde(default)]
+    pub task: Option<TaskType>,
+}
+
+impl General {
+    /// The learning task: the explicit `task` if set, otherwise inferred from `fit`.
+    pub fn task_type(&self) -> TaskType {
+        match self.task {
+            Some(task) => task,
+            None if self.fit.is_regression() => TaskType::regression,
+            None => TaskType::binary,
+        }
+    }
+
+    /// True when the task is regression.
+    pub fn is_regression(&self) -> bool {
+        self.task_type() == TaskType::regression
+    }
+
+    /// True when the task is multiclass classification.
+    pub fn is_multiclass(&self) -> bool {
+        self.task_type() == TaskType::multiclass
+    }
 }
 
 #[derive(Debug, Serialize, Deserialize, Clone, PartialEq)]
@@ -713,6 +764,7 @@ fn check_unknown_params(yaml_value: &serde_yaml::Value) -> Result<(), String> {
         "log_suffix",
         "log_level",
         "fit",
+        "task",
         "k_penalty",
         "fr_penalty",
         "bias_penalty",
@@ -1111,8 +1163,36 @@ pub fn validate(param: &mut Param) -> Result<(), String> {
         ));
     }
 
+    validate_task(param)?;
     validate_penalties(param)?;
     Ok(())
+}
+
+/// Checks that an explicit `general.task` agrees with `general.fit`.
+fn validate_task(param: &Param) -> Result<(), String> {
+    let fit = &param.general.fit;
+    match param.general.task {
+        None => Ok(()),
+        Some(TaskType::regression) if !fit.is_regression() => Err(format!(
+            "task=regression requires a regression fit (spearman, pearson, rmse, mutual_information), got fit={:?}.",
+            fit
+        )),
+        // mutual_information is defined for discrete targets too, so it stays allowed.
+        Some(TaskType::binary | TaskType::multiclass)
+            if fit.is_regression() && *fit != FitFunction::mutual_information =>
+        {
+            Err(format!(
+                "task={:?} is a classification task and cannot use the regression fit {:?}.",
+                param.general.task_type(),
+                fit
+            ))
+        }
+        Some(TaskType::multiclass) => Err(
+            "task=multiclass is not implemented yet: only binary and regression can be trained."
+                .to_string(),
+        ),
+        Some(_) => Ok(()),
+    }
 }
 
 fn validate_bootstrap(param: &mut Param) -> Result<(), String> {
@@ -1558,6 +1638,69 @@ mod tests {
         param.ga.k_min = 0;
         param.ga.k_max = 0;
         assert!(validate(&mut param).is_ok());
+    }
+
+    #[test]
+    fn test_task_inferred_from_fit_when_absent() {
+        let mut param = Param::default();
+        assert_eq!(param.general.task, None);
+        assert_eq!(param.general.task_type(), TaskType::binary);
+        assert!(!param.general.is_regression());
+
+        for fit in [
+            FitFunction::spearman,
+            FitFunction::pearson,
+            FitFunction::rmse,
+            FitFunction::mutual_information,
+        ] {
+            param.general.fit = fit;
+            assert_eq!(param.general.task_type(), TaskType::regression);
+            assert!(param.general.is_regression());
+            assert!(validate(&mut param).is_ok());
+        }
+    }
+
+    #[test]
+    fn test_explicit_task_overrides_inference() {
+        let mut param = Param::default();
+        param.general.fit = FitFunction::mutual_information;
+        param.general.task = Some(TaskType::binary);
+        assert_eq!(param.general.task_type(), TaskType::binary);
+        assert!(!param.general.is_regression());
+        assert!(validate(&mut param).is_ok());
+    }
+
+    #[test]
+    fn test_validate_task_rejects_mismatched_fit() {
+        let mut param = Param::default();
+        param.general.task = Some(TaskType::regression);
+        param.general.fit = FitFunction::auc;
+        assert!(validate(&mut param).is_err());
+
+        param.general.task = Some(TaskType::binary);
+        param.general.fit = FitFunction::rmse;
+        assert!(validate(&mut param).is_err());
+
+        param.general.task = Some(TaskType::regression);
+        assert!(validate(&mut param).is_ok());
+    }
+
+    #[test]
+    fn test_validate_task_multiclass_not_implemented() {
+        let mut param = Param::default();
+        param.general.task = Some(TaskType::multiclass);
+        assert!(param.general.is_multiclass());
+        let err = validate(&mut param).unwrap_err();
+        assert!(err.contains("not implemented"));
+    }
+
+    #[test]
+    fn test_task_key_parses_from_yaml() {
+        let yaml = "general:\n  task: regression\n  fit: spearman\n";
+        let value: serde_yaml::Value = serde_yaml::from_str(yaml).unwrap();
+        assert!(check_unknown_params(&value).is_ok());
+        let param: Param = serde_yaml::from_str(yaml).unwrap();
+        assert_eq!(param.general.task, Some(TaskType::regression));
     }
 }
 

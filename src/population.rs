@@ -142,13 +142,7 @@ impl Population {
 
             let fbm = self.select_best_population(0.05);
 
-            let is_regression = matches!(
-                param.general.fit,
-                FitFunction::spearman
-                    | FitFunction::pearson
-                    | FitFunction::rmse
-                    | FitFunction::mutual_information
-            );
+            let is_regression = param.general.is_regression();
             let fit_name = format!("{:?}", param.general.fit);
 
             if !fbm.individuals.is_empty() {
@@ -389,15 +383,7 @@ impl Population {
                 i.fit = i.fit - (param.general.threshold_ci_penalty * threshold_ci.rejection_rate);
             };
             // Bias penalty (classification only — not applicable for regression)
-            if param.general.bias_penalty != 0.0
-                && !matches!(
-                    param.general.fit,
-                    FitFunction::spearman
-                        | FitFunction::pearson
-                        | FitFunction::rmse
-                        | FitFunction::mutual_information
-                )
-            {
+            if param.general.bias_penalty != 0.0 && !param.general.is_regression() {
                 if i.cls.sensitivity < 0.5 {
                     i.fit -= (1.0 - i.cls.sensitivity) * param.general.bias_penalty
                 };
