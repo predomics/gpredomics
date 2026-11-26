@@ -252,83 +252,104 @@ fn pop_from_combinations(
         .collect();
     let data_types: Vec<u8> = param.general.data_type.split(",").map(data_type).collect();
 
-    let mut ter_converted_count = 0;
-    let mut ratio_converted_count = 0;
-    let mut ind_vec: Vec<Individual> = vec![];
-    for combination in &features_combination {
-        for language in &languages {
-            for data_type in &data_types {
-                let mut tmp_ind = pattern_ind.clone();
+    // The pattern's own features are replaced for every candidate, so candidates
+    // start from a copy that carries none of them.
+    let mut shell = pattern_ind.clone();
+    shell.features.clear();
 
-                tmp_ind.language = *language;
-                tmp_ind.data_type = *data_type;
-                tmp_ind.features = combination
-                    .iter()
-                    .filter_map(|&k| pattern_ind.features.get(&k).map(|&coeff| (k, coeff)))
-                    .filter(|(_, coeff)| *coeff != 0)
-                    .collect();
+    // Candidates of one combination are independent of the others: they are built
+    // in parallel and gathered in combination order, so the population is the
+    // same whatever the number of threads.
+    let per_combination: Vec<(Vec<Individual>, usize, usize)> = features_combination
+        .par_iter()
+        .map(|combination| {
+            let mut ter_converted_count = 0;
+            let mut ratio_converted_count = 0;
+            let mut ind_vec: Vec<Individual> = vec![];
+            for language in &languages {
+                for data_type in &data_types {
+                    let mut tmp_ind = shell.clone();
 
-                // Check feature signs for validation (only for k > 1)
-                let mut skip_model = false;
-                if expected_k > 1 {
-                    let has_negative = tmp_ind.features.values().any(|&coef| coef < 0);
-                    let has_positive = tmp_ind.features.values().any(|&coef| coef > 0);
-
-                    if tmp_ind.language == TERNARY_LANG {
-                        if !has_negative && has_positive {
-                            // TERNARY with only positive features → convert to BINARY
-                            tmp_ind.features.retain(|_, &mut coeff| coeff > 0);
-                            if !languages.contains(&BINARY_LANG) {
-                                ter_converted_count += 1;
-                            }
-                            tmp_ind.language = BINARY_LANG;
-                        } else if !has_positive {
-                            // TERNARY with only negative features → reject (not equivalent to BINARY)
-                            skip_model = true;
-                        }
-                    } else if tmp_ind.language == RATIO_LANG {
-                        // RATIO requires BOTH positive AND negative features
-                        if !has_positive || !has_negative {
-                            skip_model = true;
-                        }
-                    }
-                } else if expected_k == 1 {
-                    // For k==1, converts ratio to ternary/binary to keep mathematical consistency
-                    if tmp_ind.language == RATIO_LANG {
-                        ratio_converted_count += 1;
-                        if tmp_ind.features.values().all(|&coef| coef > 0) {
-                            tmp_ind.language = BINARY_LANG;
-                        } else if tmp_ind.features.values().all(|&coef| coef < 0) {
-                            tmp_ind.language = TERNARY_LANG;
-                        }
-                    } else if tmp_ind.language == TERNARY_LANG {
-                        // For k==1, converts ternary to binary (only positive features)
-                        if tmp_ind.features.values().all(|&coef| coef > 0) {
-                            if !languages.contains(&BINARY_LANG) {
-                                ter_converted_count += 1;
-                            }
-                            tmp_ind.language = BINARY_LANG;
-                        }
-                    }
-                }
-
-                // Remove -1 for Binary Individual
-                if tmp_ind.language == BINARY_LANG {
-                    tmp_ind.features = tmp_ind
-                        .features
-                        .into_iter()
-                        .filter(|(_, coeff)| *coeff > 0)
+                    tmp_ind.language = *language;
+                    tmp_ind.data_type = *data_type;
+                    tmp_ind.features = combination
+                        .iter()
+                        .filter_map(|&k| pattern_ind.features.get(&k).map(|&coeff| (k, coeff)))
+                        .filter(|(_, coeff)| *coeff != 0)
                         .collect();
-                }
 
-                tmp_ind.k = tmp_ind.features.len();
+                    // Check feature signs for validation (only for k > 1)
+                    let mut skip_model = false;
+                    if expected_k > 1 {
+                        let has_negative = tmp_ind.features.values().any(|&coef| coef < 0);
+                        let has_positive = tmp_ind.features.values().any(|&coef| coef > 0);
 
-                // Add individual if valid and has expected number of features
-                if !skip_model && tmp_ind.k == expected_k {
-                    ind_vec.push(tmp_ind);
+                        if tmp_ind.language == TERNARY_LANG {
+                            if !has_negative && has_positive {
+                                // TERNARY with only positive features → convert to BINARY
+                                tmp_ind.features.retain(|_, &mut coeff| coeff > 0);
+                                if !languages.contains(&BINARY_LANG) {
+                                    ter_converted_count += 1;
+                                }
+                                tmp_ind.language = BINARY_LANG;
+                            } else if !has_positive {
+                                // TERNARY with only negative features → reject (not equivalent to BINARY)
+                                skip_model = true;
+                            }
+                        } else if tmp_ind.language == RATIO_LANG {
+                            // RATIO requires BOTH positive AND negative features
+                            if !has_positive || !has_negative {
+                                skip_model = true;
+                            }
+                        }
+                    } else if expected_k == 1 {
+                        // For k==1, converts ratio to ternary/binary to keep mathematical consistency
+                        if tmp_ind.language == RATIO_LANG {
+                            ratio_converted_count += 1;
+                            if tmp_ind.features.values().all(|&coef| coef > 0) {
+                                tmp_ind.language = BINARY_LANG;
+                            } else if tmp_ind.features.values().all(|&coef| coef < 0) {
+                                tmp_ind.language = TERNARY_LANG;
+                            }
+                        } else if tmp_ind.language == TERNARY_LANG {
+                            // For k==1, converts ternary to binary (only positive features)
+                            if tmp_ind.features.values().all(|&coef| coef > 0) {
+                                if !languages.contains(&BINARY_LANG) {
+                                    ter_converted_count += 1;
+                                }
+                                tmp_ind.language = BINARY_LANG;
+                            }
+                        }
+                    }
+
+                    // Remove -1 for Binary Individual
+                    if tmp_ind.language == BINARY_LANG {
+                        tmp_ind.features = tmp_ind
+                            .features
+                            .into_iter()
+                            .filter(|(_, coeff)| *coeff > 0)
+                            .collect();
+                    }
+
+                    tmp_ind.k = tmp_ind.features.len();
+
+                    // Add individual if valid and has expected number of features
+                    if !skip_model && tmp_ind.k == expected_k {
+                        ind_vec.push(tmp_ind);
+                    }
                 }
             }
-        }
+            (ind_vec, ter_converted_count, ratio_converted_count)
+        })
+        .collect();
+
+    let mut ter_converted_count = 0;
+    let mut ratio_converted_count = 0;
+    let mut ind_vec: Vec<Individual> = Vec::new();
+    for (individuals, ter, ratio) in per_combination {
+        ter_converted_count += ter;
+        ratio_converted_count += ratio;
+        ind_vec.extend(individuals);
     }
 
     if ter_converted_count > 0 {

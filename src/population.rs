@@ -494,7 +494,27 @@ impl Population {
                 .iter()
                 .flat_map(|i| i.features.keys().copied())
                 .collect();
-            Some(data.dense_cells(&used.into_iter().collect::<Vec<usize>>()))
+            let dense = data.dense_cells(&used.into_iter().collect::<Vec<usize>>());
+            // Models on log data share ln(value / epsilon) per cell: compute it once.
+            let log_models = || {
+                self.individuals
+                    .iter()
+                    .filter(|i| i.data_type == crate::individual::LOG_TYPE)
+            };
+            match log_models().next() {
+                Some(first) => {
+                    let log_used: std::collections::BTreeSet<usize> = log_models()
+                        .flat_map(|i| i.features.keys().copied())
+                        .collect();
+                    Some(
+                        dense.with_logs(
+                            &log_used.into_iter().collect::<Vec<usize>>(),
+                            first.epsilon,
+                        ),
+                    )
+                }
+                None => Some(dense),
+            }
         } else {
             None
         };

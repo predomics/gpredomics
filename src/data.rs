@@ -58,7 +58,44 @@ pub struct SampleAnnotations {
 pub struct DenseCells<'a> {
     /// `columns[feature]` holds one value per sample, NaN where the map has no entry.
     columns: Vec<Option<Vec<f64>>>,
+    /// `log_columns[feature]` holds `ln(value / log_epsilon)`, NaN where absent.
+    log_columns: Vec<Option<Vec<f64>>>,
+    log_epsilon: f64,
     fallback: &'a HashMap<(usize, usize), f64>,
+}
+
+impl DenseCells<'_> {
+    /// Precomputes `ln(value / epsilon)` for the dense columns of `features`, so
+    /// that models on log data do not recompute it for every model.
+    ///
+    /// A feature with a value whose log is NaN (a negative value) gets no log
+    /// column: NaN is the marker for "absent", and the plain column still serves it.
+    pub fn with_logs(mut self, features: &[usize], epsilon: f64) -> Self {
+        self.log_columns = vec![None; self.columns.len()];
+        self.log_epsilon = epsilon;
+        for &feature in features {
+            if let Some(Some(column)) = self.columns.get(feature) {
+                let logs: Vec<f64> = column
+                    .iter()
+                    .map(|&v| {
+                        if v.is_nan() {
+                            f64::NAN
+                        } else {
+                            (v / epsilon).ln()
+                        }
+                    })
+                    .collect();
+                let valid = column
+                    .iter()
+                    .zip(logs.iter())
+                    .all(|(v, l)| v.is_nan() || !l.is_nan());
+                if valid {
+                    self.log_columns[feature] = Some(logs);
+                }
+            }
+        }
+        self
+    }
 }
 
 impl crate::individual::Cells for DenseCells<'_> {
@@ -73,6 +110,17 @@ impl crate::individual::Cells for DenseCells<'_> {
     #[inline]
     fn column(&self, feature: usize) -> Option<&[f64]> {
         match self.columns.get(feature) {
+            Some(Some(column)) => Some(column.as_slice()),
+            _ => None,
+        }
+    }
+
+    #[inline]
+    fn log_column(&self, feature: usize, epsilon: f64) -> Option<&[f64]> {
+        if epsilon.to_bits() != self.log_epsilon.to_bits() {
+            return None;
+        }
+        match self.log_columns.get(feature) {
             Some(Some(column)) => Some(column.as_slice()),
             _ => None,
         }
@@ -228,6 +276,8 @@ impl Data {
         }
         DenseCells {
             columns,
+            log_columns: Vec::new(),
+            log_epsilon: f64::NAN,
             fallback: &self.X,
         }
     }

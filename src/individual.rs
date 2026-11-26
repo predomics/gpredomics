@@ -109,6 +109,25 @@ pub trait Cells {
     fn column(&self, _feature: usize) -> Option<&[f64]> {
         None
     }
+
+    /// Like [`Cells::column`], but holding `ln(value / epsilon)` for each stored
+    /// value (NaN where absent), when it was precomputed for this `epsilon`.
+    fn log_column(&self, _feature: usize, _epsilon: f64) -> Option<&[f64]> {
+        None
+    }
+}
+
+/// The precomputed log column of `feature` if it covers `sample_len` samples.
+#[inline]
+fn dense_log_column<C: Cells + ?Sized>(
+    X: &C,
+    feature: usize,
+    epsilon: f64,
+    sample_len: usize,
+) -> Option<&[f64]> {
+    X.log_column(feature, epsilon)
+        .filter(|column| column.len() >= sample_len)
+        .map(|column| &column[..sample_len])
 }
 
 /// The dense column of `feature` if it covers `sample_len` samples.
@@ -1133,15 +1152,22 @@ impl Individual {
 
         // BTreeMap iterates in sorted key order — deterministic accumulation
         if self.language == RATIO_LANG {
-            let mut r: Vec<Vec<f64>> = vec![vec![0.0, 0.0]; sample_len];
+            let mut num = vec![0.0; sample_len];
+            let mut den = vec![0.0; sample_len];
             for (&feature_index, &coef) in &self.features {
-                let part = if coef > 0 { 0 } else { 1 };
+                let part = if coef > 0 { &mut num } else { &mut den };
+                if let Some(column) = dense_column(X, feature_index, sample_len) {
+                    for (p, &v) in part.iter_mut().zip(column) {
+                        *p += if v.is_nan() { 0.0 } else { v };
+                    }
+                    continue;
+                }
                 for sample in 0..sample_len {
-                    r[sample][part] += X.cell(sample, feature_index).unwrap_or(&0.0);
+                    part[sample] += X.cell(sample, feature_index).unwrap_or(&0.0);
                 }
             }
             for sample in 0..sample_len {
-                score[sample] = r[sample][0] / (r[sample][1] + self.epsilon);
+                score[sample] = num[sample] / (den[sample] + self.epsilon);
             }
         } else if self.language == MCMC_GENERIC_LANG {
             let betas = self
@@ -1211,20 +1237,28 @@ impl Individual {
         let mut score = vec![0.0; sample_len];
 
         if self.language == RATIO_LANG {
-            let mut r: Vec<Vec<f64>> = vec![vec![0.0, 0.0]; sample_len];
+            let mut num = vec![0.0; sample_len];
+            let mut den = vec![0.0; sample_len];
             for (&feature_index, &coef) in &self.features {
-                let part = if coef > 0 { 0 } else { 1 };
+                let part = if coef > 0 { &mut num } else { &mut den };
+                if let Some(column) = dense_column(X, feature_index, sample_len) {
+                    for (p, &v) in part.iter_mut().zip(column) {
+                        let v = if v.is_nan() { 0.0 } else { v };
+                        *p += if v > self.epsilon { 1.0 } else { 0.0 };
+                    }
+                    continue;
+                }
                 for sample in 0..sample_len {
-                    r[sample][part] +=
-                        if X.cell(sample, feature_index).unwrap_or(&0.0) > &self.epsilon {
-                            1.0
-                        } else {
-                            0.0
-                        };
+                    part[sample] += if X.cell(sample, feature_index).unwrap_or(&0.0) > &self.epsilon
+                    {
+                        1.0
+                    } else {
+                        0.0
+                    };
                 }
             }
             for sample in 0..sample_len {
-                score[sample] = r[sample][0] / (r[sample][1] + self.epsilon);
+                score[sample] = num[sample] / (den[sample] + self.epsilon);
             }
         } else if self.language == MCMC_GENERIC_LANG {
             let betas = self
@@ -1305,17 +1339,34 @@ impl Individual {
         let mut score = vec![0.0; sample_len];
 
         if self.language == RATIO_LANG {
-            let mut r: Vec<Vec<f64>> = vec![vec![0.0, 0.0]; sample_len];
+            let mut num = vec![0.0; sample_len];
+            let mut den = vec![0.0; sample_len];
             for (&feature_index, &coef) in &self.features {
-                let part = if coef > 0 { 0 } else { 1 };
+                let part = if coef > 0 { &mut num } else { &mut den };
+                if let Some(logs) = dense_log_column(X, feature_index, self.epsilon, sample_len) {
+                    for (p, &l) in part.iter_mut().zip(logs) {
+                        if !l.is_nan() {
+                            *p += l * coef.unsigned_abs() as f64;
+                        }
+                    }
+                    continue;
+                }
+                if let Some(column) = dense_column(X, feature_index, sample_len) {
+                    for (p, &v) in part.iter_mut().zip(column) {
+                        if !v.is_nan() {
+                            *p += (v / self.epsilon).ln() * coef.unsigned_abs() as f64;
+                        }
+                    }
+                    continue;
+                }
                 for sample in 0..sample_len {
                     if let Some(val) = X.cell(sample, feature_index) {
-                        r[sample][part] += (val / self.epsilon).ln() * coef.unsigned_abs() as f64;
+                        part[sample] += (val / self.epsilon).ln() * coef.unsigned_abs() as f64;
                     }
                 }
             }
             for sample in 0..sample_len {
-                score[sample] = r[sample][0] / (r[sample][1] + self.epsilon);
+                score[sample] = num[sample] / (den[sample] + self.epsilon);
             }
         } else if self.language == MCMC_GENERIC_LANG {
             let betas = self
@@ -1347,6 +1398,14 @@ impl Individual {
         } else {
             for (&feature_index, &coef) in &self.features {
                 let x_coef = coef as f64;
+                if let Some(logs) = dense_log_column(X, feature_index, self.epsilon, sample_len) {
+                    for (s, &l) in score.iter_mut().zip(logs) {
+                        if !l.is_nan() {
+                            *s += l * x_coef;
+                        }
+                    }
+                    continue;
+                }
                 if let Some(column) = dense_column(X, feature_index, sample_len) {
                     for (s, &v) in score.iter_mut().zip(column) {
                         if !v.is_nan() {
@@ -1392,18 +1451,26 @@ impl Individual {
         let mut score = vec![0.0; sample_len];
 
         if self.language == RATIO_LANG {
-            let mut r: Vec<Vec<f64>> = vec![vec![0.0, 0.0]; sample_len];
+            let mut num = vec![0.0; sample_len];
+            let mut den = vec![0.0; sample_len];
             for (&feature_index, &coef) in &self.features {
                 let mean = *feature_means.get(&feature_index).unwrap_or(&0.0);
                 let std = *feature_stds.get(&feature_index).unwrap_or(&1.0);
-                let part = if coef > 0 { 0 } else { 1 };
+                let part = if coef > 0 { &mut num } else { &mut den };
+                if let Some(column) = dense_column(X, feature_index, sample_len) {
+                    for (p, &v) in part.iter_mut().zip(column) {
+                        let v = if v.is_nan() { 0.0 } else { v };
+                        *p += (v - mean) / std;
+                    }
+                    continue;
+                }
                 for sample in 0..sample_len {
                     let v = *X.cell(sample, feature_index).unwrap_or(&0.0);
-                    r[sample][part] += (v - mean) / std;
+                    part[sample] += (v - mean) / std;
                 }
             }
             for sample in 0..sample_len {
-                score[sample] = r[sample][0] / (r[sample][1] + self.epsilon);
+                score[sample] = num[sample] / (den[sample] + self.epsilon);
             }
         } else if self.language == MCMC_GENERIC_LANG {
             let betas = self
@@ -8130,7 +8197,12 @@ mod dense_scoring_tests {
 
         // Feature 24 keeps no dense column, so it exercises the fallback too.
         let dense_features: Vec<usize> = (0..24).collect();
-        let dense = data.dense_cells(&dense_features);
+        // Logs are precomputed for half of the dense features only, so the log
+        // data type goes through all three paths: log column, column, map.
+        let log_features: Vec<usize> = (0..12).collect();
+        let dense = data
+            .dense_cells(&dense_features)
+            .with_logs(&log_features, 1e-5);
 
         for &data_type in &[RAW_TYPE, PREVALENCE_TYPE, LOG_TYPE, ZSCORE_TYPE] {
             for &language in &[BINARY_LANG, TERNARY_LANG, POW2_LANG, RATIO_LANG] {
