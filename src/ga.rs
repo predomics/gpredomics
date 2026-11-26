@@ -13,6 +13,7 @@ use rand::prelude::*;
 use rand::seq::index::sample;
 use rand::Rng;
 use rand_chacha::ChaCha8Rng;
+use rayon::prelude::*;
 use std::cmp::min;
 use std::collections::HashMap;
 use std::io::Write;
@@ -696,54 +697,71 @@ pub fn cross_over(
     children_number: usize,
     rng: &mut ChaCha8Rng,
 ) -> Population {
-    let mut children = Population::new();
+    // One draw from the caller's generator seeds the whole batch; child `i` then
+    // uses its own stream of that seed. Children are therefore independent of each
+    // other and of the number of threads, and are gathered in index order.
+    let base = rng.next_u64();
+    let individuals: Vec<Individual> = (0..children_number)
+        .into_par_iter()
+        .map(|i| {
+            let rng = &mut item_rng(base, i);
+            let [p1, p2] = parents
+                .individuals
+                .choose_multiple(rng, 2)
+                .collect::<Vec<_>>()
+                .try_into()
+                .expect("Vec must have exactly 2 elements");
 
-    for _i in 0..children_number {
-        let [p1, p2] = parents
-            .individuals
-            .choose_multiple(rng, 2)
-            .collect::<Vec<_>>()
-            .try_into()
-            .expect("Vec must have exactly 2 elements");
+            let main_parent = *[p1, p2].choose(rng).unwrap();
+            let mut child = Individual::child(main_parent);
 
-        let main_parent = *[p1, p2].choose(rng).unwrap();
-        let mut child = Individual::child(main_parent);
+            let mut all_features: Vec<usize> = p1
+                .features
+                .keys()
+                .chain(p2.features.keys())
+                .copied()
+                .collect();
+            all_features.sort_unstable();
+            all_features.dedup();
 
-        let mut all_features: Vec<usize> = p1
-            .features
-            .keys()
-            .chain(p2.features.keys())
-            .copied()
-            .collect();
-        all_features.sort_unstable();
-        all_features.dedup();
-
-        // Genes are gathered in feature order and the map is built in one go,
-        // which is cheaper than one tree insertion per gene.
-        let mut genes: Vec<(usize, i8)> = Vec::with_capacity(all_features.len());
-        for &feature in &all_features {
-            let (parent, parent_lang) = if rng.gen_bool(0.5) {
-                (p1, p1.language)
-            } else {
-                (p2, p2.language)
-            };
-
-            if let Some(&val) = parent.features.get(&feature) {
-                let converted_val = if individual::needs_conversion(parent_lang, child.language) {
-                    individual::gene_convert_from_to(parent_lang, child.language, val)
+            // Genes are gathered in feature order and the map is built in one go,
+            // which is cheaper than one tree insertion per gene.
+            let mut genes: Vec<(usize, i8)> = Vec::with_capacity(all_features.len());
+            for &feature in &all_features {
+                let (parent, parent_lang) = if rng.gen_bool(0.5) {
+                    (p1, p1.language)
                 } else {
-                    val
+                    (p2, p2.language)
                 };
-                genes.push((feature, converted_val));
-            }
-        }
-        child.features = genes.into_iter().collect();
 
-        child.count_k();
-        child.parents = Some(vec![p1.hash, p2.hash]);
-        children.individuals.push(child);
-    }
-    children
+                if let Some(&val) = parent.features.get(&feature) {
+                    let converted_val = if individual::needs_conversion(parent_lang, child.language)
+                    {
+                        individual::gene_convert_from_to(parent_lang, child.language, val)
+                    } else {
+                        val
+                    };
+                    genes.push((feature, converted_val));
+                }
+            }
+            child.features = genes.into_iter().collect();
+
+            child.count_k();
+            child.parents = Some(vec![p1.hash, p2.hash]);
+            child
+        })
+        .collect();
+    Population { individuals }
+}
+
+/// Random generator of item `index` in a batch seeded by `base`.
+///
+/// Every item gets its own ChaCha stream of the same seed, so items can be
+/// processed in any order, or in parallel, and still draw the same numbers.
+fn item_rng(base: u64, index: usize) -> ChaCha8Rng {
+    let mut rng = ChaCha8Rng::seed_from_u64(base);
+    rng.set_stream(index as u64);
+    rng
 }
 
 /// Mutate a portion of the children population based on specified parameters
@@ -773,29 +791,41 @@ pub fn mutate(
         let individuals_to_mutate =
             sample(rng, children.individuals.len(), num_mutated_individuals);
 
+        // The individuals to mutate come from the caller's generator; each one is
+        // then mutated with its own stream, in parallel, whatever the thread count.
+        let mut selected = vec![false; children.individuals.len()];
         for idx in individuals_to_mutate {
-            // Mutate features for each selected individual
-            let individual = &mut children.individuals[idx]; // Get a mutable reference
-            let feature_indices = sample(rng, feature_len, num_mutated_features)
-                .iter()
-                .map(|i| feature_selection[i])
-                .collect::<Vec<usize>>();
-
-            match individual.language {
-                individual::TERNARY_LANG | individual::RATIO_LANG => {
-                    mutate_ternary(individual, param, &feature_indices, rng);
-                }
-                individual::POW2_LANG => {
-                    mutate_pow2(individual, param, &feature_indices, rng);
-                }
-                individual::BINARY_LANG => {
-                    mutate_binary(individual, param, &feature_indices, rng);
-                }
-                other => {
-                    panic!("Unsupported language {}", other);
-                }
-            };
+            selected[idx] = true;
         }
+        let base = rng.next_u64();
+
+        children
+            .individuals
+            .par_iter_mut()
+            .enumerate()
+            .filter(|(idx, _)| selected[*idx])
+            .for_each(|(idx, individual)| {
+                let rng = &mut item_rng(base, idx);
+                let feature_indices = sample(rng, feature_len, num_mutated_features)
+                    .iter()
+                    .map(|i| feature_selection[i])
+                    .collect::<Vec<usize>>();
+
+                match individual.language {
+                    individual::TERNARY_LANG | individual::RATIO_LANG => {
+                        mutate_ternary(individual, param, &feature_indices, rng);
+                    }
+                    individual::POW2_LANG => {
+                        mutate_pow2(individual, param, &feature_indices, rng);
+                    }
+                    individual::BINARY_LANG => {
+                        mutate_binary(individual, param, &feature_indices, rng);
+                    }
+                    other => {
+                        panic!("Unsupported language {}", other);
+                    }
+                };
+            });
     }
 }
 
@@ -1758,6 +1788,46 @@ mod tests {
         }
     }
 
+    /// Cross-over and mutation must give the same children with one thread as
+    /// with many: each child draws from its own random stream.
+    #[test]
+    fn test_cross_over_and_mutation_do_not_depend_on_thread_count() {
+        let pop = create_test_population(30, TERNARY_LANG, PREVALENCE_TYPE);
+        let mut param = Param::default();
+        param.ga.mutated_children_pct = 80.0;
+        param.ga.mutated_features_pct = 30.0;
+        param.ga.mutation_non_null_chance_pct = 50.0;
+        let feature_selection: Vec<usize> = (0..60).collect();
+
+        let run = |threads: usize| {
+            rayon::ThreadPoolBuilder::new()
+                .num_threads(threads)
+                .build()
+                .unwrap()
+                .install(|| {
+                    let mut rng = ChaCha8Rng::seed_from_u64(2026);
+                    let mut children = cross_over(&pop, 500, &mut rng);
+                    mutate(&mut children, &param, &feature_selection, &mut rng);
+                    let after: u64 = rng.next_u64();
+                    let genes: Vec<_> = children
+                        .individuals
+                        .iter()
+                        .map(|i| (i.features.clone(), i.k, i.language))
+                        .collect();
+                    (genes, after)
+                })
+        };
+
+        let single = run(1);
+        assert_eq!(single.0.len(), 500);
+        assert_eq!(single, run(8));
+        assert_eq!(single, run(3));
+        // Children are not all alike, and mutation changed some of them.
+        let distinct: std::collections::HashSet<_> =
+            single.0.iter().map(|(f, _, _)| f.clone()).collect();
+        assert!(distinct.len() > 100);
+    }
+
     #[test]
     fn test_cross_over_deterministic_with_seed() {
         let pop = create_test_population(10, TERNARY_LANG, PREVALENCE_TYPE);
@@ -1952,7 +2022,16 @@ mod tests {
             "Should create requested children with 2+ parents"
         );
         for child in &children.individuals {
-            assert!(!child.features.is_empty(), "Child should have features");
+            // Each gene is taken from one parent or dropped, so a child may end up
+            // with no feature (it is removed later as stillborn); whatever it
+            // keeps must come from a parent, with that parent's sign.
+            for (feature, coef) in &child.features {
+                let from_parent = pop
+                    .individuals
+                    .iter()
+                    .any(|p| p.features.get(feature) == Some(coef));
+                assert!(from_parent, "Gene {} should come from a parent", feature);
+            }
             assert!(
                 child.parents.is_some(),
                 "Child should have parent information"
