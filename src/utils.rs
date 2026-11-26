@@ -1198,6 +1198,29 @@ pub fn stratify_indices_by_class(y: &[f64]) -> (Vec<usize>, Vec<usize>) {
     (pos_indices, neg_indices)
 }
 
+/// Groups sample indices by class for labels coded 0..n_classes-1.
+///
+/// Element `c` of the result holds the indices of the samples of class `c`, in
+/// their original order. Any other label (unlabelled samples) is left out.
+///
+/// # Examples
+///
+/// ```
+/// # use gpredomics::utils::stratify_indices_by_classes;
+/// let y = vec![0.0, 2.0, 1.0, -1.0, 2.0, 0.0];
+/// let per_class = stratify_indices_by_classes(&y, 3);
+/// assert_eq!(per_class, vec![vec![0, 5], vec![2], vec![1, 4]]);
+/// ```
+pub fn stratify_indices_by_classes(y: &[f64], n_classes: usize) -> Vec<Vec<usize>> {
+    let mut per_class: Vec<Vec<usize>> = vec![Vec::new(); n_classes];
+    for (i, &label) in y.iter().enumerate() {
+        if label >= 0.0 && label.fract() == 0.0 && (label as usize) < n_classes {
+            per_class[label as usize].push(i);
+        }
+    }
+    per_class
+}
+
 /// Perform stratified bootstrap or subsampling
 ///
 /// When subsample_frac < 1.0, performs subsampling without replacement (each index appears at most once).

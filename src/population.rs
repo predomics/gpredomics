@@ -2559,6 +2559,7 @@ mod tests {
             .map(|i| if i % 2 == 0 { 1.0 } else { 0.0 })
             .collect();
         Data {
+            multiclass: false,
             X,
             y,
             sample_len: num_samples,

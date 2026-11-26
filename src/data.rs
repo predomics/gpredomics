@@ -50,6 +50,9 @@ pub struct SampleAnnotations {
     pub sample_tags: HashMap<usize, Vec<String>>,
 }
 
+/// Label given to unlabelled samples in multiclass data (see [`Data::multiclass`]).
+pub const UNKNOWN_CLASS: f64 = -1.0;
+
 /// Main data structure for storing feature matrix, target values, and related metadata.
 #[derive(Clone, Serialize, Deserialize, PartialEq)]
 pub struct Data {
@@ -92,6 +95,12 @@ pub struct Data {
 
     /// Class labels
     pub classes: Vec<String>,
+
+    /// True when y holds more than two real classes coded 0..K-1 (K = `classes.len()`),
+    /// with [`UNKNOWN_CLASS`] for unlabelled samples. False keeps the binary/regression
+    /// reading of y, where 2 marks an unlabelled sample.
+    #[serde(default)]
+    pub multiclass: bool,
 }
 
 impl Data {
@@ -114,6 +123,7 @@ impl Data {
             feature_len: 0,
             sample_len: 0,
             classes: Vec::new(),
+            multiclass: false,
             feature_annotations: None,
             sample_annotations: None,
         }
@@ -135,6 +145,100 @@ impl Data {
         self.features == other.features
             && self.feature_len == other.feature_len
             && self.classes == other.classes
+            && self.multiclass == other.multiclass
+    }
+
+    /// Number of real classes: `classes.len()` for multiclass data, 2 otherwise.
+    pub fn n_classes(&self) -> usize {
+        if self.multiclass {
+            self.classes.len()
+        } else {
+            2
+        }
+    }
+
+    /// Loads X and a y file holding more than two classes.
+    ///
+    /// Labels may be text or numbers. They are recoded to 0..K-1, in the order of
+    /// `classes` when it is not empty (every label found must then be listed), otherwise
+    /// in sorted order (numeric when all labels are numbers). Samples with no label,
+    /// an empty label or `NA` get [`UNKNOWN_CLASS`]. `self.classes` ends up holding the
+    /// K label names, so loading a test set with the training `classes` gives the same coding.
+    pub fn load_data_multiclass(
+        &mut self,
+        X_path: &str,
+        y_path: &str,
+        features_in_rows: bool,
+        classes: &[String],
+    ) -> Result<(), Box<dyn Error>> {
+        self.multiclass = true;
+        self.classes = classes.to_vec();
+        self.load_data(X_path, y_path, features_in_rows)
+    }
+
+    /// Recodes raw multiclass labels to 0..K-1 and fills `self.y` in sample order.
+    fn encode_multiclass_labels(
+        &mut self,
+        raw: &HashMap<String, String>,
+    ) -> Result<(), Box<dyn Error>> {
+        let is_missing = |label: &str| label.is_empty() || label == "NA";
+
+        if self.classes.is_empty() {
+            let mut labels: Vec<String> = raw
+                .values()
+                .filter(|l| !is_missing(l))
+                .cloned()
+                .collect::<std::collections::BTreeSet<String>>()
+                .into_iter()
+                .collect();
+            let numeric: Option<Vec<f64>> = labels.iter().map(|l| l.parse::<f64>().ok()).collect();
+            if let Some(values) = numeric {
+                let mut order: Vec<usize> = (0..labels.len()).collect();
+                order.sort_by(|&a, &b| values[a].total_cmp(&values[b]));
+                labels = order.into_iter().map(|i| labels[i].clone()).collect();
+            }
+            self.classes = labels;
+        }
+
+        if self.classes.len() < 2 {
+            return Err(format!(
+                "Multiclass y needs at least two classes, found {}.",
+                self.classes.len()
+            )
+            .into());
+        }
+
+        let code: HashMap<&str, f64> = self
+            .classes
+            .iter()
+            .enumerate()
+            .map(|(i, c)| (c.as_str(), i as f64))
+            .collect();
+
+        let mut y = Vec::with_capacity(self.samples.len());
+        for sample_name in &self.samples {
+            match raw.get(sample_name) {
+                Some(label) if !is_missing(label) => match code.get(label.as_str()) {
+                    Some(c) => y.push(*c),
+                    None => {
+                        return Err(format!(
+                            "Class label '{}' (sample {}) is not among the expected classes {:?}.",
+                            label, sample_name, self.classes
+                        )
+                        .into())
+                    }
+                },
+                _ => {
+                    warn!(
+                        "No y value available for {}. Marking this sample as unlabelled.",
+                        sample_name
+                    );
+                    y.push(UNKNOWN_CLASS);
+                }
+            }
+        }
+        self.y = y;
+        Ok(())
     }
 
     /// Loads data from `X.tsv` and `y.tsv` files.
@@ -228,6 +332,20 @@ impl Data {
         let file_y = File::open(y_path)?;
         let reader_y = BufReader::new(file_y);
 
+        if self.multiclass {
+            let mut raw: HashMap<String, String> = HashMap::new();
+            for line in reader_y.lines().skip(1) {
+                let line = line?;
+                let mut fields = trim_line(&line).split(delimiter_y);
+                if let Some(sample_name) = fields.next() {
+                    if let Some(value) = fields.next() {
+                        raw.insert(sample_name.to_string(), value.trim().to_string());
+                    }
+                }
+            }
+            return self.encode_multiclass_labels(&raw);
+        }
+
         // Parse y file and store target values
         let mut y_map = HashMap::new();
         for line in reader_y.lines().skip(1) {
@@ -239,7 +357,12 @@ impl Data {
             if let Some(sample_name) = fields.next() {
                 // Second field is the target value
                 if let Some(value) = fields.next() {
-                    let target: f64 = value.parse()?;
+                    let target: f64 = value.parse().map_err(|_| {
+                        format!(
+                            "Class label '{}' for sample {} is not a number. Text labels are only read for multiclass data (task: multiclass).",
+                            value, sample_name
+                        )
+                    })?;
                     y_map.insert(sample_name.to_string(), target);
                 }
             }
@@ -1414,6 +1537,7 @@ impl Data {
             feature_len: self.feature_len,
             sample_len: samples.len(),
             classes: self.classes.clone(),
+            multiclass: self.multiclass,
             feature_annotations: self.feature_annotations.clone(),
             sample_annotations,
         }
@@ -1479,6 +1603,7 @@ impl Data {
             feature_len: self.feature_len,
             sample_len: self.sample_len,
             classes: self.classes.clone(),
+            multiclass: self.multiclass,
             feature_annotations: self.feature_annotations.clone(),
             sample_annotations: self.sample_annotations.clone(),
         }
@@ -1557,6 +1682,43 @@ impl Data {
     ///
     /// A vector of sample indices representing the random subset.  
     pub fn random_subset(&self, n_samples: usize, rng: &mut ChaCha8Rng) -> Vec<usize> {
+        if self.multiclass {
+            // Proportional draw per class, largest remainders first, then shuffle.
+            let per_class = utils::stratify_indices_by_classes(&self.y, self.n_classes());
+            let labelled: usize = per_class.iter().map(|c| c.len()).sum();
+            let target = n_samples.min(labelled);
+            let mut quota: Vec<usize> = per_class
+                .iter()
+                .map(|c| {
+                    if labelled == 0 {
+                        0
+                    } else {
+                        target * c.len() / labelled
+                    }
+                })
+                .collect();
+            let mut order: Vec<usize> = (0..per_class.len()).collect();
+            order.sort_by_key(|&c| {
+                std::cmp::Reverse((target * per_class[c].len()) % labelled.max(1))
+            });
+            let mut left = target - quota.iter().sum::<usize>();
+            for &c in order.iter().cycle() {
+                if left == 0 {
+                    break;
+                }
+                if quota[c] < per_class[c].len() {
+                    quota[c] += 1;
+                    left -= 1;
+                }
+            }
+            let mut chosen: Vec<usize> = Vec::with_capacity(target);
+            for (c, indices) in per_class.iter().enumerate() {
+                chosen.extend(indices.choose_multiple(rng, quota[c]).cloned());
+            }
+            chosen.shuffle(rng);
+            return chosen;
+        }
+
         // Use stratify_indices_by_class to separate positive and negative samples
         let (indices_class1, indices_class0) = utils::stratify_indices_by_class(&self.y);
 
@@ -1631,6 +1793,19 @@ impl Data {
             test_ratio > 0.0 && test_ratio < 1.0,
             "test_ratio must be in (0,1)"
         );
+
+        if self.multiclass && stratify_by.is_none() {
+            let mut train_indices = Vec::new();
+            let mut test_indices = Vec::new();
+            for mut indices in utils::stratify_indices_by_classes(&self.y, self.n_classes()) {
+                indices.shuffle(rng);
+                let n_test = ((indices.len() as f64) * test_ratio).round() as usize;
+                let (test, train) = indices.split_at(n_test.min(indices.len()));
+                train_indices.extend_from_slice(train);
+                test_indices.extend_from_slice(test);
+            }
+            return (self.subset(train_indices), self.subset(test_indices));
+        }
 
         if stratify_by.is_none() {
             // Easy case: simple stratification by class only
@@ -1731,6 +1906,17 @@ impl Data {
 
             (train_part, test_part)
         };
+
+        if self.multiclass {
+            let mut train_indices = Vec::new();
+            let mut test_indices = Vec::new();
+            for indices in utils::stratify_indices_by_classes(&self.y, self.n_classes()) {
+                let (train, test) = split_by_annotation(&indices, rng, test_ratio);
+                train_indices.extend(train);
+                test_indices.extend(test);
+            }
+            return (self.subset(train_indices), self.subset(test_indices));
+        }
 
         // Split within each class
         let (train_1, test_1) = split_by_annotation(&indices_class1, rng, test_ratio);
@@ -1839,6 +2025,7 @@ mod tests {
             feature_class.insert(0, 0);
             feature_class.insert(1, 1);
             Data {
+                multiclass: false,
                 X,
                 y: vec![0.0, 1.0, 0.0, 1.0, 1.0, 1.0],
                 features: vec!["feature1".to_string(), "feature2".to_string()],
@@ -1889,6 +2076,7 @@ mod tests {
                 .collect();
 
             Data {
+                multiclass: false,
                 X,
                 y,
                 sample_len: num_samples,
@@ -1940,6 +2128,7 @@ mod tests {
                 .collect();
 
             Data {
+                multiclass: false,
                 X,
                 y,
                 sample_len: num_samples,
@@ -2020,6 +2209,7 @@ mod tests {
             feature_class.insert(1, 1);
 
             Data {
+                multiclass: false,
                 X,
                 y: vec![1.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0], // Vraies étiquettes
                 features: vec!["feature1".to_string(), "feature2".to_string()],
@@ -2072,6 +2262,7 @@ mod tests {
             feature_class.insert(1, 1);
 
             Data {
+                multiclass: false,
                 X,
                 y: vec![1.0, 0.0, 1.0, 0.0, 0.0], // Vraies étiquettes
                 features: vec!["feature1".to_string(), "feature2".to_string()],
@@ -2119,6 +2310,7 @@ mod tests {
             feature_class.insert(1, 1);
 
             Data {
+                multiclass: false,
                 X,
                 y: vec![0.0, 0.0, 0.0, 1.0, 0.0], // Vraies étiquettes
                 features: vec!["feature1".to_string(), "feature2".to_string()],
@@ -2495,6 +2687,7 @@ mod tests {
     #[test]
     fn test_add_basic() {
         let mut data1 = Data {
+            multiclass: false,
             X: HashMap::from([((0, 0), 0.5), ((1, 0), 0.8)]),
             y: vec![0.0, 1.0],
             features: vec!["feature1".to_string()],
@@ -2512,6 +2705,7 @@ mod tests {
         };
 
         let data2 = Data {
+            multiclass: false,
             X: HashMap::from([((0, 0), 0.3), ((1, 0), 0.6)]),
             y: vec![1.0, 0.0],
             features: vec!["feature1".to_string()],
@@ -4186,5 +4380,207 @@ mod tests {
 
         std::fs::remove_file(temp_x).unwrap();
         std::fs::remove_file(temp_y).unwrap();
+    }
+}
+
+#[cfg(test)]
+mod multiclass_tests {
+    use super::*;
+    use crate::cv::CV;
+    use rand::SeedableRng;
+    use std::io::Write;
+
+    /// Writes X (samples in rows) and y files for `labels`, one sample per label.
+    fn write_dataset(labels: &[&str]) -> (tempfile::TempDir, String, String) {
+        let dir = tempfile::tempdir().unwrap();
+        let x_path = dir.path().join("X.tsv");
+        let y_path = dir.path().join("y.tsv");
+        let mut x = File::create(&x_path).unwrap();
+        writeln!(x, "sample\tf1\tf2\tf3\tf4").unwrap();
+        let mut y = File::create(&y_path).unwrap();
+        writeln!(y, "sample\tclass").unwrap();
+        for (i, label) in labels.iter().enumerate() {
+            writeln!(x, "s{}\t{}\t1.0\t0.5\t2.0", i, i as f64 * 0.1).unwrap();
+            if *label != "<absent>" {
+                writeln!(y, "s{}\t{}", i, label).unwrap();
+            }
+        }
+        (
+            dir,
+            x_path.to_str().unwrap().to_string(),
+            y_path.to_str().unwrap().to_string(),
+        )
+    }
+
+    fn three_class_data(per_class: usize) -> Data {
+        let mut labels = Vec::new();
+        for _ in 0..per_class {
+            labels.extend(["control", "adenoma", "CRC"]);
+        }
+        let (_dir, x, y) = write_dataset(&labels);
+        let mut data = Data::new();
+        data.load_data_multiclass(&x, &y, false, &[]).unwrap();
+        data
+    }
+
+    #[test]
+    fn text_labels_are_coded_in_sorted_order() {
+        let (_dir, x, y) = write_dataset(&["control", "adenoma", "CRC", "control"]);
+        let mut data = Data::new();
+        data.load_data_multiclass(&x, &y, false, &[]).unwrap();
+        assert!(data.multiclass);
+        assert_eq!(data.classes, vec!["CRC", "adenoma", "control"]);
+        assert_eq!(data.n_classes(), 3);
+        assert_eq!(data.y, vec![2.0, 1.0, 0.0, 2.0]);
+    }
+
+    #[test]
+    fn given_class_order_is_respected() {
+        let (_dir, x, y) = write_dataset(&["control", "adenoma", "CRC"]);
+        let classes: Vec<String> = ["control", "adenoma", "CRC"]
+            .iter()
+            .map(|c| c.to_string())
+            .collect();
+        let mut data = Data::new();
+        data.load_data_multiclass(&x, &y, false, &classes).unwrap();
+        assert_eq!(data.classes, classes);
+        assert_eq!(data.y, vec![0.0, 1.0, 2.0]);
+    }
+
+    #[test]
+    fn numeric_labels_keep_numeric_order_and_two_is_a_class() {
+        let (_dir, x, y) = write_dataset(&["2", "10", "0", "2"]);
+        let mut data = Data::new();
+        data.load_data_multiclass(&x, &y, false, &[]).unwrap();
+        assert_eq!(data.classes, vec!["0", "2", "10"]);
+        assert_eq!(data.y, vec![1.0, 2.0, 0.0, 1.0]);
+    }
+
+    #[test]
+    fn missing_labels_become_unknown() {
+        let (_dir, x, y) = write_dataset(&["a", "<absent>", "b", "NA", "c"]);
+        let mut data = Data::new();
+        data.load_data_multiclass(&x, &y, false, &[]).unwrap();
+        assert_eq!(data.classes, vec!["a", "b", "c"]);
+        assert_eq!(data.y, vec![0.0, UNKNOWN_CLASS, 1.0, UNKNOWN_CLASS, 2.0]);
+    }
+
+    #[test]
+    fn label_outside_given_classes_is_an_error() {
+        let (_dir, x, y) = write_dataset(&["a", "b", "z"]);
+        let classes: Vec<String> = ["a", "b", "c"].iter().map(|c| c.to_string()).collect();
+        let mut data = Data::new();
+        let err = data
+            .load_data_multiclass(&x, &y, false, &classes)
+            .unwrap_err();
+        assert!(err.to_string().contains("'z'"));
+    }
+
+    #[test]
+    fn text_labels_without_multiclass_give_a_clear_error() {
+        let (_dir, x, y) = write_dataset(&["control", "case"]);
+        let mut data = Data::new();
+        let err = data.load_data(&x, &y, false).unwrap_err();
+        assert!(err.to_string().contains("task: multiclass"));
+    }
+
+    #[test]
+    fn binary_loading_still_marks_missing_as_two() {
+        let (_dir, x, y) = write_dataset(&["0", "<absent>", "1"]);
+        let mut data = Data::new();
+        data.load_data(&x, &y, false).unwrap();
+        assert!(!data.multiclass);
+        assert_eq!(data.y, vec![0.0, 2.0, 1.0]);
+        assert_eq!(data.n_classes(), 2);
+    }
+
+    #[test]
+    fn subset_keeps_multiclass_coding() {
+        let data = three_class_data(4);
+        let sub = data.subset(vec![0, 1, 2]);
+        assert!(sub.multiclass);
+        assert_eq!(sub.classes, data.classes);
+        assert!(data.check_compatibility(&sub));
+    }
+
+    #[test]
+    fn cv_folds_keep_every_class_and_every_sample() {
+        let data = three_class_data(10);
+        let mut rng = ChaCha8Rng::seed_from_u64(42);
+        let cv = CV::new(&data, 5, &mut rng);
+        assert_eq!(cv.validation_folds.len(), 5);
+        let mut seen: Vec<String> = Vec::new();
+        for fold in &cv.validation_folds {
+            assert_eq!(fold.sample_len, 6);
+            for c in 0..3 {
+                assert_eq!(fold.y.iter().filter(|&&v| v == c as f64).count(), 2);
+            }
+            seen.extend(fold.samples.iter().cloned());
+        }
+        seen.sort();
+        seen.dedup();
+        assert_eq!(seen.len(), 30);
+        for train in &cv.training_sets {
+            assert_eq!(train.sample_len, 24);
+            assert!(train.multiclass);
+        }
+    }
+
+    #[test]
+    fn cv_fold_sizes_stay_even_with_uneven_classes() {
+        // 7 + 7 + 7 samples in 5 folds: each class has two chunks of 2 and three of 1.
+        let data = three_class_data(7);
+        let mut rng = ChaCha8Rng::seed_from_u64(1);
+        let cv = CV::new(&data, 5, &mut rng);
+        let sizes: Vec<usize> = cv.validation_folds.iter().map(|f| f.sample_len).collect();
+        assert_eq!(sizes.iter().sum::<usize>(), 21);
+        assert!(sizes.iter().max().unwrap() - sizes.iter().min().unwrap() <= 1);
+    }
+
+    #[test]
+    fn cv_ignores_unlabelled_samples() {
+        let (_dir, x, y) = write_dataset(&[
+            "a", "b", "c", "a", "b", "c", "a", "b", "c", "a", "b", "c", "NA", "NA",
+        ]);
+        let mut data = Data::new();
+        data.load_data_multiclass(&x, &y, false, &[]).unwrap();
+        let mut rng = ChaCha8Rng::seed_from_u64(3);
+        let cv = CV::new(&data, 2, &mut rng);
+        let total: usize = cv.validation_folds.iter().map(|f| f.sample_len).sum();
+        assert_eq!(total, 12);
+        assert!(cv
+            .validation_folds
+            .iter()
+            .all(|f| f.y.iter().all(|&v| v != UNKNOWN_CLASS)));
+    }
+
+    #[test]
+    fn train_test_split_is_stratified_over_all_classes() {
+        let data = three_class_data(10);
+        let mut rng = ChaCha8Rng::seed_from_u64(42);
+        let (train, test) = data.train_test_split(0.2, &mut rng, None);
+        assert_eq!(train.sample_len, 24);
+        assert_eq!(test.sample_len, 6);
+        for c in 0..3 {
+            assert_eq!(test.y.iter().filter(|&&v| v == c as f64).count(), 2);
+            assert_eq!(train.y.iter().filter(|&&v| v == c as f64).count(), 8);
+        }
+    }
+
+    #[test]
+    fn random_subset_is_proportional_and_exact() {
+        let data = three_class_data(10);
+        let mut rng = ChaCha8Rng::seed_from_u64(42);
+        let chosen = data.random_subset(10, &mut rng);
+        assert_eq!(chosen.len(), 10);
+        let mut unique = chosen.clone();
+        unique.sort();
+        unique.dedup();
+        assert_eq!(unique.len(), 10);
+        for c in 0..3 {
+            let n = chosen.iter().filter(|&&i| data.y[i] == c as f64).count();
+            assert!((3..=4).contains(&n));
+        }
+        assert_eq!(data.random_subset(100, &mut rng).len(), 30);
     }
 }

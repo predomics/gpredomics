@@ -47,7 +47,17 @@ impl CV {
         let unique_y: HashSet<u64> = data.y.iter().map(|v| v.to_bits()).collect();
         let is_regression = unique_y.len() > 3;
 
-        let validation_folds: Vec<Data> = if is_regression {
+        let validation_folds: Vec<Data> = if data.multiclass {
+            let per_class = utils::stratify_indices_by_classes(&data.y, data.n_classes());
+            let class_folds = per_class
+                .into_iter()
+                .map(|indices| utils::split_into_balanced_random_chunks(indices, folds, rng))
+                .collect();
+            merge_class_folds(class_folds, folds)
+                .into_iter()
+                .map(|i| data.subset(i))
+                .collect()
+        } else if is_regression {
             warn!(
                 "Continuous y detected ({} unique values) — using random (non-stratified) CV splitting",
                 unique_y.len()
@@ -117,8 +127,6 @@ impl CV {
         rng: &mut ChaCha8Rng,
         stratify_by: &str,
     ) -> CV {
-        let (indices_class1, indices_class0) = utils::stratify_indices_by_class(&data.y);
-
         let annot = data
             .sample_annotations
             .as_ref()
@@ -157,17 +165,30 @@ impl CV {
         }
 
         // Stratify each class separately by the annotation column
-        let indices_class0_folds =
-            stratify_by_annotation(indices_class0, annot, col_idx, folds, rng);
-        let indices_class1_folds =
-            stratify_by_annotation(indices_class1, annot, col_idx, folds, rng);
+        let validation_folds: Vec<Data> = if data.multiclass {
+            let per_class = utils::stratify_indices_by_classes(&data.y, data.n_classes());
+            let class_folds = per_class
+                .into_iter()
+                .map(|indices| stratify_by_annotation(indices, annot, col_idx, folds, rng))
+                .collect();
+            merge_class_folds(class_folds, folds)
+                .into_iter()
+                .map(|i| data.subset(i))
+                .collect()
+        } else {
+            let (indices_class1, indices_class0) = utils::stratify_indices_by_class(&data.y);
+            let indices_class0_folds =
+                stratify_by_annotation(indices_class0, annot, col_idx, folds, rng);
+            let indices_class1_folds =
+                stratify_by_annotation(indices_class1, annot, col_idx, folds, rng);
 
-        let validation_folds: Vec<Data> = indices_class0_folds
-            .into_iter()
-            .zip(indices_class1_folds.into_iter())
-            .map(|(i1, i2)| i1.into_iter().chain(i2).collect::<Vec<usize>>())
-            .map(|i| data.subset(i))
-            .collect();
+            indices_class0_folds
+                .into_iter()
+                .zip(indices_class1_folds.into_iter())
+                .map(|(i1, i2)| i1.into_iter().chain(i2).collect::<Vec<usize>>())
+                .map(|i| data.subset(i))
+                .collect()
+        };
 
         let mut training_sets: Vec<Data> = Vec::new();
         for i in 0..folds {
@@ -640,6 +661,25 @@ impl CV {
 }
 
 // unit tests
+/// Merges per-class fold assignments into `folds` validation folds.
+///
+/// `class_folds[c][j]` holds the samples of class `c` in its chunk `j`. Chunk sizes
+/// within a class differ by at most one, the larger ones coming first, so each class
+/// starts where the previous one stopped handing out its larger chunks. That keeps
+/// the fold sizes even when there are many classes.
+fn merge_class_folds(class_folds: Vec<Vec<Vec<usize>>>, folds: usize) -> Vec<Vec<usize>> {
+    let mut merged: Vec<Vec<usize>> = vec![Vec::new(); folds];
+    let mut offset = 0;
+    for chunks in class_folds {
+        let n: usize = chunks.iter().map(|c| c.len()).sum();
+        for (j, chunk) in chunks.into_iter().enumerate() {
+            merged[(j + offset) % folds].extend(chunk);
+        }
+        offset = (offset + n % folds) % folds;
+    }
+    merged
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1790,6 +1830,7 @@ mod tests {
         y.extend(vec![1.0; 30]);
 
         let mut data = Data {
+            multiclass: false,
             X,
             y,
             sample_len: num_samples,

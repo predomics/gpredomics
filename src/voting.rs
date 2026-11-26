@@ -2516,6 +2516,7 @@ mod tests {
         feature_class.insert(0, 1);
 
         Data {
+            multiclass: false,
             X,
             y: vec![true_class],
             features: vec!["feature1".to_string()],
@@ -2917,6 +2918,7 @@ mod tests {
         feature_class.insert(0, 1);
 
         let data = Data {
+            multiclass: false,
             X,
             y: vec![1.0, 0.0, 1.0],
             features: vec!["feature1".to_string()],
@@ -3035,6 +3037,7 @@ mod tests {
         feature_class.insert(0, 1);
 
         Data {
+            multiclass: false,
             X,
             y: true_classes,
             features: vec!["feature1".to_string()],
@@ -4315,6 +4318,7 @@ mod tests {
         feature_class.insert(0, 1);
 
         let data = Data {
+            multiclass: false,
             X,
             y: vec![1.0, 0.0],
             features: vec!["feature1".to_string()],
