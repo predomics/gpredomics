@@ -484,18 +484,27 @@ pub fn evolve(
     // Filter before cross-over to improve diversity
     if param.ga.forced_diversity_pct != 0.0 && epoch % param.ga.forced_diversity_epochs == 0 {
         let n = new_pop.individuals.len();
-        new_pop =
+        let filtered =
             new_pop.filter_by_signed_jaccard_dissimilarity(param.ga.forced_diversity_pct, true);
-        if new_pop.individuals.len() > 1 {
+        if filtered.individuals.len() > 1 {
             debug!(
                 "Parents filtered for diversity: {}/{} individuals retained",
-                new_pop.individuals.len(),
+                filtered.individuals.len(),
                 n
             );
+            new_pop = filtered;
         } else {
-            warn!("Only 1 Individual kept after filtration with diversity");
+            // Cross-over needs two parents: a filter that keeps fewer is not applied.
+            warn!(
+                "Diversity filter would keep {} of {} parents; keeping the unfiltered parents",
+                filtered.individuals.len(),
+                n
+            );
         }
     }
+
+    // Small populations (or small selection percentages) can select fewer than two parents.
+    ensure_two_parents(&mut new_pop, &pop);
 
     // Generate children
     let mut children_to_create = param.ga.population_size as usize - new_pop.individuals.len();
@@ -620,6 +629,51 @@ fn select_parents(pop: &Population, param: &Param, rng: &mut ChaCha8Rng) -> Popu
         );
     }
     parents
+}
+
+/// Make sure the parent pool holds at least two individuals so that cross-over can run.
+///
+/// Missing parents are taken from `pop` in its current order (best first once the
+/// population is sorted), skipping individuals already selected.
+///
+/// # Arguments
+///
+/// * `parents` - The selected parents, completed in place.
+/// * `pop` - The population the parents were selected from.
+///
+/// # Panics
+///
+/// Panics if `pop` itself holds fewer than two individuals: no cross-over is possible.
+fn ensure_two_parents(parents: &mut Population, pop: &Population) {
+    if parents.individuals.len() >= 2 {
+        return;
+    }
+    if pop.individuals.len() < 2 {
+        panic!(
+            "The genetic algorithm needs at least 2 individuals to breed, found {}: \
+             increase population_size",
+            pop.individuals.len()
+        );
+    }
+    let selected = parents.individuals.len();
+    for candidate in &pop.individuals {
+        if parents.individuals.len() >= 2 {
+            break;
+        }
+        if !parents.individuals.iter().any(|p| p == candidate) {
+            parents.individuals.push(candidate.clone());
+        }
+    }
+    // Every remaining candidate is identical to the one already selected: breed it with itself.
+    while parents.individuals.len() < 2 {
+        parents.individuals.push(pop.individuals[0].clone());
+    }
+    warn!(
+        "Only {} parent(s) selected; completed to {} from the population. \
+         Consider a larger population_size or selection percentages.",
+        selected,
+        parents.individuals.len()
+    );
 }
 
 /// Perform crossover between parents to generate children
@@ -1805,6 +1859,61 @@ mod tests {
                 "Mutation should not change data_type"
             );
         }
+    }
+
+    #[test]
+    fn test_ensure_two_parents_completes_from_population() {
+        let pop = create_test_population(5, TERNARY_LANG, PREVALENCE_TYPE);
+
+        // No parent selected: the first two individuals of the population are used
+        let mut none = Population::new();
+        ensure_two_parents(&mut none, &pop);
+        assert_eq!(none.individuals.len(), 2);
+
+        // One parent selected: it is kept and a different individual is added
+        let mut one = Population::new();
+        one.individuals.push(pop.individuals[0].clone());
+        ensure_two_parents(&mut one, &pop);
+        assert_eq!(one.individuals.len(), 2);
+        assert!(one.individuals[0] == pop.individuals[0]);
+
+        // Enough parents: untouched
+        let mut three = Population::new();
+        three
+            .individuals
+            .extend(pop.individuals.iter().take(3).cloned());
+        ensure_two_parents(&mut three, &pop);
+        assert_eq!(three.individuals.len(), 3);
+
+        // The completed pool is usable by cross_over (this used to panic)
+        let mut rng = ChaCha8Rng::seed_from_u64(42);
+        let children = cross_over(&one, 4, &mut rng);
+        assert_eq!(children.individuals.len(), 4);
+    }
+
+    #[test]
+    fn test_ensure_two_parents_with_identical_individuals() {
+        let mut pop = Population::new();
+        let mut ind = Individual::new();
+        ind.language = TERNARY_LANG;
+        ind.data_type = PREVALENCE_TYPE;
+        ind.features.insert(0, 1);
+        ind.k = 1;
+        pop.individuals.push(ind.clone());
+        pop.individuals.push(ind.clone());
+
+        let mut parents = Population::new();
+        parents.individuals.push(ind);
+        ensure_two_parents(&mut parents, &pop);
+        assert_eq!(parents.individuals.len(), 2);
+    }
+
+    #[test]
+    #[should_panic(expected = "needs at least 2 individuals to breed")]
+    fn test_ensure_two_parents_needs_two_individuals() {
+        let pop = create_test_population(1, TERNARY_LANG, PREVALENCE_TYPE);
+        let mut parents = Population::new();
+        ensure_two_parents(&mut parents, &pop);
     }
 
     #[test]
