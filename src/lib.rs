@@ -79,6 +79,8 @@ pub mod ga;
 pub mod ils;
 /// Implements LASSO/Elastic Net via coordinate descent.
 pub mod lasso;
+/// Multiclass classification by decomposition into binary sub-models
+pub mod multiclass;
 /// Implements simulated annealing.
 pub mod sa;
 

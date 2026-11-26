@@ -1,0 +1,943 @@
+//! Multiclass classification by decomposition into binary sub-models.
+//!
+//! A K-class problem is split into binary problems, either one per pair of
+//! classes (one-vs-one) or one per class against all the others (one-vs-all).
+//! Each binary problem is learnt by the ordinary binary engine, and the
+//! sub-models are then combined by an aggregation rule.
+
+use crate::data::{Data, UNKNOWN_CLASS};
+use crate::experiment::Experiment;
+use crate::individual::Individual;
+use crate::param::{Param, TaskType};
+use log::{info, warn};
+use rand::SeedableRng;
+use rand_chacha::ChaCha8Rng;
+use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
+use std::sync::atomic::AtomicBool;
+use std::sync::Arc;
+
+/// How a K-class problem is split into binary problems.
+#[derive(Debug, Serialize, Deserialize, Clone, Copy, PartialEq, Eq)]
+#[allow(non_camel_case_types)]
+pub enum MulticlassStrategy {
+    /// One sub-model per pair of classes, trained on the samples of that pair.
+    ovo,
+    /// One sub-model per class, trained against all the other classes pooled.
+    ova,
+}
+
+/// How the sub-model outputs are combined into one class.
+#[derive(Debug, Serialize, Deserialize, Clone, Copy, PartialEq, Eq)]
+#[allow(non_camel_case_types)]
+pub enum MulticlassAggregation {
+    /// Each sub-model votes for one class; ties go to the most frequent training class.
+    vote,
+    /// Votes, with ties broken by the summed confidence of the votes received.
+    vote_tie_break,
+    /// The class with the largest summed signed confidence wins.
+    maximization,
+}
+
+/// One binary sub-model of a multiclass model.
+#[derive(Serialize, Deserialize, Clone, PartialEq)]
+pub struct SubModel {
+    /// Class predicted when the score is at or above the threshold.
+    pub positive: usize,
+    /// Class predicted otherwise; `None` means "any other class" (one-vs-all).
+    pub negative: Option<usize>,
+    /// The binary model.
+    pub individual: Individual,
+    /// Standard deviation of (score - threshold) on the training samples of this
+    /// sub-model. Margins are divided by it so sub-models are comparable.
+    pub margin_sd: f64,
+    /// Feature means of the training view (z-score data type only).
+    #[serde(default)]
+    pub feature_means: HashMap<usize, f64>,
+    /// Feature standard deviations of the training view (z-score data type only).
+    #[serde(default)]
+    pub feature_stds: HashMap<usize, f64>,
+}
+
+impl SubModel {
+    /// Standardised signed margin per sample: positive values favour `positive`.
+    pub fn margins(&self, data: &Data) -> Vec<f64> {
+        let scores = if self.feature_means.is_empty() {
+            self.individual.evaluate(data)
+        } else {
+            let mut view = data.clone();
+            view.feature_means = self.feature_means.clone();
+            view.feature_stds = self.feature_stds.clone();
+            self.individual.evaluate(&view)
+        };
+        let sd = if self.margin_sd > 0.0 {
+            self.margin_sd
+        } else {
+            1.0
+        };
+        scores
+            .iter()
+            .map(|s| (s - self.individual.cls.threshold) / sd)
+            .collect()
+    }
+}
+
+/// Performance of a multiclass model on one dataset.
+#[derive(Debug, Serialize, Deserialize, Clone, PartialEq, Default)]
+pub struct MulticlassMetrics {
+    /// Fraction of labelled samples predicted correctly.
+    pub accuracy: f64,
+    /// Mean of the per-class recalls.
+    pub balanced_accuracy: f64,
+    /// Mean of the per-class precisions (0 for a class never predicted).
+    pub macro_precision: f64,
+    /// Mean of the per-class recalls (0 for a class with no sample).
+    pub macro_recall: f64,
+    /// Mean of the per-class F1 scores.
+    pub macro_f1: f64,
+    /// Per-class recall, in class order.
+    pub recall: Vec<f64>,
+    /// Per-class precision, in class order.
+    pub precision: Vec<f64>,
+    /// `confusion[t][p]` = number of samples of class `t` predicted as class `p`.
+    pub confusion: Vec<Vec<usize>>,
+    /// Mean AUC of the sub-models, each on the samples of its own binary problem.
+    pub mean_submodel_auc: f64,
+    /// Number of labelled samples used.
+    pub n: usize,
+}
+
+/// Computes multiclass metrics from predicted and true classes.
+///
+/// Samples whose true label is not in `0..n_classes` (unlabelled) are ignored.
+/// `mean_submodel_auc` is left at 0; it needs the sub-model scores.
+pub fn compute_metrics(predicted: &[usize], y: &[f64], n_classes: usize) -> MulticlassMetrics {
+    let mut confusion = vec![vec![0usize; n_classes]; n_classes];
+    for (&p, &t) in predicted.iter().zip(y.iter()) {
+        if t >= 0.0 && t.fract() == 0.0 && (t as usize) < n_classes && p < n_classes {
+            confusion[t as usize][p] += 1;
+        }
+    }
+    let n: usize = confusion.iter().map(|row| row.iter().sum::<usize>()).sum();
+    let correct: usize = (0..n_classes).map(|c| confusion[c][c]).sum();
+
+    let ratio = |num: usize, den: usize| {
+        if den > 0 {
+            num as f64 / den as f64
+        } else {
+            0.0
+        }
+    };
+    let mut recall = Vec::with_capacity(n_classes);
+    let mut precision = Vec::with_capacity(n_classes);
+    let mut f1_sum = 0.0;
+    for c in 0..n_classes {
+        let support: usize = confusion[c].iter().sum();
+        let predicted_c: usize = (0..n_classes).map(|t| confusion[t][c]).sum();
+        let r = ratio(confusion[c][c], support);
+        let p = ratio(confusion[c][c], predicted_c);
+        f1_sum += if r + p > 0.0 {
+            2.0 * r * p / (r + p)
+        } else {
+            0.0
+        };
+        recall.push(r);
+        precision.push(p);
+    }
+    let mean = |v: &[f64]| {
+        if v.is_empty() {
+            0.0
+        } else {
+            v.iter().sum::<f64>() / v.len() as f64
+        }
+    };
+    let macro_recall = mean(&recall);
+    MulticlassMetrics {
+        accuracy: ratio(correct, n),
+        balanced_accuracy: macro_recall,
+        macro_precision: mean(&precision),
+        macro_recall,
+        macro_f1: if n_classes > 0 {
+            f1_sum / n_classes as f64
+        } else {
+            0.0
+        },
+        recall,
+        precision,
+        confusion,
+        mean_submodel_auc: 0.0,
+        n,
+    }
+}
+
+/// The binary problems of a decomposition, as (positive class, negative class).
+///
+/// One-vs-one gives every pair `a < b` with `b` positive, mirroring the binary
+/// convention that the higher code is the positive class. One-vs-all gives one
+/// entry per class with `None` as the negative side.
+pub fn class_pairs(n_classes: usize, strategy: MulticlassStrategy) -> Vec<(usize, Option<usize>)> {
+    match strategy {
+        MulticlassStrategy::ovo => (0..n_classes)
+            .flat_map(|a| ((a + 1)..n_classes).map(move |b| (b, Some(a))))
+            .collect(),
+        MulticlassStrategy::ova => (0..n_classes).map(|c| (c, None)).collect(),
+    }
+}
+
+/// Builds the binary dataset of one sub-problem from multiclass data.
+///
+/// Samples of `positive` get y = 1. With `negative = Some(b)` only samples of
+/// class `b` are kept, with y = 0; with `None` every other labelled sample is
+/// kept with y = 0. Unlabelled samples are dropped. The result is plain binary
+/// data (`multiclass = false`) whose `classes` are `[negative name, positive name]`.
+pub fn binary_view(data: &Data, positive: usize, negative: Option<usize>) -> Data {
+    let keep = |label: f64| -> bool {
+        if label == UNKNOWN_CLASS || label < 0.0 {
+            return false;
+        }
+        match negative {
+            Some(neg) => label == positive as f64 || label == neg as f64,
+            None => true,
+        }
+    };
+    let indices: Vec<usize> = (0..data.sample_len).filter(|&i| keep(data.y[i])).collect();
+    let mut view = data.subset(indices);
+    for label in view.y.iter_mut() {
+        *label = if *label == positive as f64 { 1.0 } else { 0.0 };
+    }
+    let name = |c: usize| {
+        data.classes
+            .get(c)
+            .cloned()
+            .unwrap_or_else(|| c.to_string())
+    };
+    view.multiclass = false;
+    view.classes = vec![
+        negative.map(name).unwrap_or_else(|| "rest".to_string()),
+        name(positive),
+    ];
+    view
+}
+
+/// Combines standardised margins into one class per sample.
+///
+/// `margins[s][i]` is the margin of sub-model `s` for sample `i`; `pairs[s]` gives
+/// its (positive, negative) classes. Remaining ties go to the class with the
+/// larger `priors` value, then to the lower class index, so the result never
+/// depends on the other samples or on a random draw.
+pub fn aggregate(
+    margins: &[Vec<f64>],
+    pairs: &[(usize, Option<usize>)],
+    n_classes: usize,
+    aggregation: MulticlassAggregation,
+    priors: &[f64],
+) -> Vec<usize> {
+    let n_samples = margins.first().map(|m| m.len()).unwrap_or(0);
+    let prior = |c: usize| priors.get(c).copied().unwrap_or(0.0);
+    // Highest score wins; candidates are scanned in class order so that, at equal
+    // score and prior, the lower index is kept.
+    let best = |candidates: &[usize], score: &dyn Fn(usize) -> f64| -> usize {
+        let mut winner = candidates[0];
+        for &c in &candidates[1..] {
+            let (sc, sw) = (score(c), score(winner));
+            if sc > sw || (sc == sw && prior(c) > prior(winner)) {
+                winner = c;
+            }
+        }
+        winner
+    };
+    let all: Vec<usize> = (0..n_classes).collect();
+
+    (0..n_samples)
+        .map(|i| {
+            let mut votes = vec![0usize; n_classes];
+            // Confidence of the votes each class received.
+            let mut support = vec![0.0f64; n_classes];
+            // Signed evidence: margins in favour minus margins against.
+            let mut signed = vec![0.0f64; n_classes];
+            for (s, &(pos, neg)) in pairs.iter().enumerate() {
+                let m = margins[s][i];
+                signed[pos] += m;
+                if let Some(neg) = neg {
+                    signed[neg] -= m;
+                }
+                if m >= 0.0 {
+                    votes[pos] += 1;
+                    support[pos] += m;
+                } else if let Some(neg) = neg {
+                    votes[neg] += 1;
+                    support[neg] += -m;
+                }
+            }
+            if aggregation == MulticlassAggregation::maximization {
+                return best(&all, &|c| signed[c]);
+            }
+            let max_votes = *votes.iter().max().unwrap_or(&0);
+            // One-vs-all with no positive sub-model: no class claimed the sample.
+            let candidates: Vec<usize> = if max_votes == 0 {
+                all.clone()
+            } else {
+                (0..n_classes).filter(|&c| votes[c] == max_votes).collect()
+            };
+            if candidates.len() == 1 {
+                return candidates[0];
+            }
+            match aggregation {
+                MulticlassAggregation::vote => best(&candidates, &|_| 0.0),
+                _ if max_votes == 0 => best(&candidates, &|c| signed[c]),
+                _ => best(&candidates, &|c| support[c]),
+            }
+        })
+        .collect()
+}
+
+/// A multiclass model: binary sub-models plus the rule that combines them.
+#[derive(Serialize, Deserialize, Clone, PartialEq)]
+pub struct MulticlassModel {
+    /// Decomposition used.
+    pub strategy: MulticlassStrategy,
+    /// Aggregation rule used at prediction time.
+    pub aggregation: MulticlassAggregation,
+    /// Class names, in code order.
+    pub classes: Vec<String>,
+    /// Class frequencies in the training data, used to settle remaining ties.
+    pub class_priors: Vec<f64>,
+    /// The binary sub-models.
+    pub submodels: Vec<SubModel>,
+}
+
+impl MulticlassModel {
+    /// Number of classes.
+    pub fn n_classes(&self) -> usize {
+        self.classes.len()
+    }
+
+    /// Number of distinct features used across all sub-models.
+    pub fn k(&self) -> usize {
+        self.features().len()
+    }
+
+    /// Distinct feature indices used across all sub-models, sorted.
+    pub fn features(&self) -> Vec<usize> {
+        let mut features: Vec<usize> = self
+            .submodels
+            .iter()
+            .flat_map(|s| s.individual.features.keys().copied())
+            .collect();
+        features.sort_unstable();
+        features.dedup();
+        features
+    }
+
+    /// Features used by at least two sub-models, sorted.
+    pub fn shared_features(&self) -> Vec<usize> {
+        let mut counts: HashMap<usize, usize> = HashMap::new();
+        for s in &self.submodels {
+            for f in s.individual.features.keys() {
+                *counts.entry(*f).or_insert(0) += 1;
+            }
+        }
+        let mut shared: Vec<usize> = counts
+            .into_iter()
+            .filter(|(_, n)| *n >= 2)
+            .map(|(f, _)| f)
+            .collect();
+        shared.sort_unstable();
+        shared
+    }
+
+    fn pairs(&self) -> Vec<(usize, Option<usize>)> {
+        self.submodels
+            .iter()
+            .map(|s| (s.positive, s.negative))
+            .collect()
+    }
+
+    /// Predicted class code for every sample of `data`.
+    pub fn predict(&self, data: &Data) -> Vec<usize> {
+        let margins: Vec<Vec<f64>> = self.submodels.iter().map(|s| s.margins(data)).collect();
+        aggregate(
+            &margins,
+            &self.pairs(),
+            self.n_classes(),
+            self.aggregation,
+            &self.class_priors,
+        )
+    }
+
+    /// Metrics of the model on multiclass `data`.
+    pub fn evaluate(&self, data: &Data) -> MulticlassMetrics {
+        let predicted = self.predict(data);
+        let mut metrics = compute_metrics(&predicted, &data.y, self.n_classes());
+        let aucs: Vec<f64> = self
+            .submodels
+            .iter()
+            .map(|s| {
+                let view = binary_view(data, s.positive, s.negative);
+                let margins = s.margins(&view);
+                crate::utils::compute_auc_from_value(&margins, &view.y)
+            })
+            .filter(|auc| auc.is_finite())
+            .collect();
+        if !aucs.is_empty() {
+            metrics.mean_submodel_auc = aucs.iter().sum::<f64>() / aucs.len() as f64;
+        }
+        metrics
+    }
+}
+
+/// Result of a multiclass run.
+#[derive(Serialize, Deserialize, Clone)]
+pub struct MulticlassExperiment {
+    /// Identifier, built like the binary experiment id.
+    pub id: String,
+    /// Engine version that produced the experiment.
+    pub gpredomics_version: String,
+    /// Start time of the run.
+    pub timestamp: String,
+    /// Parameters of the run.
+    pub parameters: Param,
+    /// Multiclass training data.
+    pub train_data: Data,
+    /// Multiclass test data, if any.
+    pub test_data: Option<Data>,
+    /// The binary experiment of each sub-problem, in sub-model order.
+    pub sub_experiments: Vec<Experiment>,
+    /// The model made of the best sub-model of each binary experiment.
+    pub model: MulticlassModel,
+    /// Metrics on the training data.
+    pub train_metrics: MulticlassMetrics,
+    /// Metrics on the test data, if any.
+    pub test_metrics: Option<MulticlassMetrics>,
+    /// Wall-clock duration in seconds.
+    pub execution_time: f64,
+}
+
+/// Standard deviation of a slice (population formula); 0 for fewer than two values.
+fn std_dev(values: &[f64]) -> f64 {
+    if values.len() < 2 {
+        return 0.0;
+    }
+    let mean = values.iter().sum::<f64>() / values.len() as f64;
+    (values.iter().map(|v| (v - mean).powi(2)).sum::<f64>() / values.len() as f64).sqrt()
+}
+
+/// Parameters of the binary run of one sub-problem.
+fn sub_param(param: &Param, classes: &[String]) -> Param {
+    let mut sub = param.clone();
+    sub.general.task = Some(TaskType::binary);
+    sub.general.threshold_ci_n_bootstrap = 0;
+    sub.general.save_exp = String::new();
+    sub.general.csv_report = false;
+    sub.data.classes = classes.to_vec();
+    sub.data.inverse_classes = false;
+    sub.data.holdout_ratio = 0.0;
+    sub.voting.vote = false;
+    sub
+}
+
+/// Loads the multiclass training and test data named in `param`.
+fn load(param: &Param) -> Result<(Data, Option<Data>), Box<dyn std::error::Error>> {
+    let mut data = Data::new();
+    data.load_data_multiclass(
+        &param.data.X,
+        &param.data.y,
+        param.data.features_in_rows,
+        &param.data.classes,
+    )?;
+    if !param.data.feature_annotations.is_empty() {
+        match data.load_feature_annotation(&param.data.feature_annotations) {
+            Ok(fa) => data.feature_annotations = Some(fa),
+            Err(e) => warn!("Could not load feature annotations: {}", e),
+        }
+    }
+    if !param.data.sample_annotations.is_empty() {
+        match data.load_sample_annotation(&param.data.sample_annotations) {
+            Ok(sa) => data.sample_annotations = Some(sa),
+            Err(e) => warn!("Could not load sample annotations: {}", e),
+        }
+    }
+    let test = if !param.data.Xtest.is_empty() && !param.data.ytest.is_empty() {
+        let mut td = Data::new();
+        td.load_data_multiclass(
+            &param.data.Xtest,
+            &param.data.ytest,
+            param.data.features_in_rows,
+            &data.classes,
+        )?;
+        Some(td)
+    } else {
+        None
+    };
+    Ok((data, test))
+}
+
+/// Runs a multiclass experiment from the files named in `param`.
+///
+/// # Panics
+///
+/// Panics if the data cannot be loaded, like the binary `run`.
+pub fn run_multiclass(param: &Param, running: Arc<AtomicBool>) -> MulticlassExperiment {
+    let (mut data, mut test_data) = match load(param) {
+        Ok(loaded) => loaded,
+        Err(e) => panic!("Failed to load data: {}", e),
+    };
+    if test_data.is_none() && param.data.holdout_ratio > 0.0 {
+        let mut rng = ChaCha8Rng::seed_from_u64(param.general.seed);
+        let stratify_by = if data.sample_annotations.is_some() {
+            Some(param.cv.stratify_by.as_str())
+        } else {
+            None
+        };
+        let (train, holdout) =
+            data.train_test_split(param.data.holdout_ratio, &mut rng, stratify_by);
+        data = train;
+        test_data = Some(holdout);
+    }
+    run_multiclass_on_data(data, test_data, param, running)
+}
+
+/// Runs a multiclass experiment on data already in memory.
+///
+/// `data` (and `test_data`) must be multiclass data, as produced by
+/// [`Data::load_data_multiclass`]. One binary experiment is run per sub-problem
+/// with the algorithm named in `param`; the best model of each becomes a sub-model.
+pub fn run_multiclass_on_data(
+    data: Data,
+    test_data: Option<Data>,
+    param: &Param,
+    running: Arc<AtomicBool>,
+) -> MulticlassExperiment {
+    assert!(
+        data.multiclass,
+        "run_multiclass_on_data needs multiclass data"
+    );
+    let start = std::time::Instant::now();
+    let timestamp = chrono::Local::now().format("%Y-%m-%d_%H-%M-%S").to_string();
+    let n_classes = data.n_classes();
+    let strategy = param.multiclass.strategy;
+    let pairs = class_pairs(n_classes, strategy);
+
+    let labelled = data.y.iter().filter(|&&v| v >= 0.0).count().max(1) as f64;
+    let class_priors: Vec<f64> = (0..n_classes)
+        .map(|c| data.y.iter().filter(|&&v| v == c as f64).count() as f64 / labelled)
+        .collect();
+
+    let mut sub_experiments = Vec::with_capacity(pairs.len());
+    let mut submodels = Vec::with_capacity(pairs.len());
+    for (s, &(positive, negative)) in pairs.iter().enumerate() {
+        let view = binary_view(&data, positive, negative);
+        let view_test = test_data
+            .as_ref()
+            .map(|td| binary_view(td, positive, negative));
+        info!(
+            "Multiclass sub-model {}/{}: {} vs {} ({} samples)",
+            s + 1,
+            pairs.len(),
+            view.classes[1],
+            view.classes[0],
+            view.sample_len
+        );
+        let sub = sub_param(param, &view.classes);
+        let exp = crate::run_on_data(view, view_test, &sub, running.clone());
+
+        let mut individual = exp
+            .final_population
+            .as_ref()
+            .and_then(|pop| pop.individuals.first().cloned())
+            .unwrap_or_else(|| {
+                panic!(
+                    "No model was produced for the sub-problem {} vs {}",
+                    exp.train_data.classes[1], exp.train_data.classes[0]
+                )
+            });
+        // Make sure the threshold is the one that optimises the fit on this view.
+        individual.compute_roc_and_metrics(&exp.train_data, &sub.general.fit, None);
+        let scores = individual.evaluate(&exp.train_data);
+        let margins: Vec<f64> = scores
+            .iter()
+            .map(|v| v - individual.cls.threshold)
+            .collect();
+        submodels.push(SubModel {
+            positive,
+            negative,
+            individual,
+            margin_sd: std_dev(&margins),
+            feature_means: exp.train_data.feature_means.clone(),
+            feature_stds: exp.train_data.feature_stds.clone(),
+        });
+        sub_experiments.push(exp);
+    }
+
+    let model = MulticlassModel {
+        strategy,
+        aggregation: param.multiclass.aggregation,
+        classes: data.classes.clone(),
+        class_priors,
+        submodels,
+    };
+    let train_metrics = model.evaluate(&data);
+    let test_metrics = test_data.as_ref().map(|td| model.evaluate(td));
+
+    let git_hash = option_env!("GPREDOMICS_GIT_SHA").unwrap_or("unknown");
+    MulticlassExperiment {
+        id: format!(
+            "{}_{}_multiclass_{}",
+            param.general.save_exp.split('.').next().unwrap_or(""),
+            param.general.algo,
+            timestamp
+        ),
+        gpredomics_version: format!("{}#{}", env!("CARGO_PKG_VERSION"), git_hash),
+        timestamp,
+        parameters: param.clone(),
+        train_data: data,
+        test_data,
+        sub_experiments,
+        model,
+        train_metrics,
+        test_metrics,
+        execution_time: start.elapsed().as_secs_f64(),
+    }
+}
+
+impl MulticlassExperiment {
+    /// Human-readable summary: metrics, confusion matrix and the sub-models.
+    pub fn display_results(&self) -> String {
+        let model = &self.model;
+        let mut text = format!(
+            "\n=============== Multiclass experiment {} ===============\n\n",
+            self.id
+        );
+        text.push_str(&format!(
+            "Classes ({}): {}\nStrategy: {:?}   Aggregation: {:?}   Sub-models: {}\n",
+            model.n_classes(),
+            model.classes.join(", "),
+            model.strategy,
+            model.aggregation,
+            model.submodels.len()
+        ));
+        text.push_str(&format!(
+            "Distinct features: {} ({} shared by at least two sub-models)\n\n",
+            model.k(),
+            model.shared_features().len()
+        ));
+
+        let line = |name: &str, m: &MulticlassMetrics| {
+            format!(
+                "{:<6} n={:<5} accuracy={:.3}  balanced_accuracy={:.3}  macro_f1={:.3}  macro_precision={:.3}  mean_submodel_auc={:.3}\n",
+                name, m.n, m.accuracy, m.balanced_accuracy, m.macro_f1, m.macro_precision, m.mean_submodel_auc
+            )
+        };
+        text.push_str(&line("Train", &self.train_metrics));
+        if let Some(test) = &self.test_metrics {
+            text.push_str(&line("Test", test));
+        }
+
+        let shown = self.test_metrics.as_ref().unwrap_or(&self.train_metrics);
+        let which = if self.test_metrics.is_some() {
+            "test"
+        } else {
+            "train"
+        };
+        let width = model
+            .classes
+            .iter()
+            .map(|c| c.len())
+            .max()
+            .unwrap_or(5)
+            .max(5);
+        text.push_str(&format!(
+            "\nConfusion matrix ({}; rows = true class, columns = predicted)\n",
+            which
+        ));
+        text.push_str(&format!("{:>w$} ", "", w = width));
+        for c in &model.classes {
+            text.push_str(&format!("{:>w$} ", c, w = width));
+        }
+        text.push_str("  recall\n");
+        for (t, row) in shown.confusion.iter().enumerate() {
+            text.push_str(&format!("{:>w$} ", model.classes[t], w = width));
+            for v in row {
+                text.push_str(&format!("{:>w$} ", v, w = width));
+            }
+            text.push_str(&format!("  {:.3}\n", shown.recall[t]));
+        }
+
+        text.push_str("\nSub-models (score >= threshold predicts the first class)\n");
+        for s in &model.submodels {
+            let negative = s
+                .negative
+                .map(|c| model.classes[c].clone())
+                .unwrap_or_else(|| "rest".to_string());
+            let mut terms: Vec<String> = s
+                .individual
+                .features
+                .iter()
+                .map(|(f, coef)| {
+                    let name = self
+                        .train_data
+                        .features
+                        .get(*f)
+                        .cloned()
+                        .unwrap_or_else(|| f.to_string());
+                    format!("{}{}", if *coef >= 0 { "+" } else { "-" }, name)
+                })
+                .collect();
+            terms.sort();
+            text.push_str(&format!(
+                "  {} vs {}: k={} train_auc={:.3} threshold={:.4}  [{}]\n",
+                model.classes[s.positive],
+                negative,
+                s.individual.k,
+                s.individual.cls.auc,
+                s.individual.cls.threshold,
+                terms.join(" ")
+            ));
+        }
+
+        if let Some(test) = &self.test_metrics {
+            text.push_str(&format!(
+                "\nQUALITY train_accuracy={:.6} test_accuracy={:.6} test_balanced_accuracy={:.6} test_macro_f1={:.6}\n",
+                self.train_metrics.accuracy, test.accuracy, test.balanced_accuracy, test.macro_f1
+            ));
+        }
+        text
+    }
+
+    /// Saves the experiment as JSON.
+    pub fn save_json<P: AsRef<std::path::Path>>(
+        &self,
+        path: P,
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let file = std::fs::File::create(path)?;
+        serde_json::to_writer(std::io::BufWriter::new(file), self)?;
+        Ok(())
+    }
+
+    /// Loads an experiment saved with [`MulticlassExperiment::save_json`].
+    pub fn load_json<P: AsRef<std::path::Path>>(
+        path: P,
+    ) -> Result<Self, Box<dyn std::error::Error>> {
+        let file = std::fs::File::open(path)?;
+        Ok(serde_json::from_reader(std::io::BufReader::new(file))?)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const OVO3: [(usize, Option<usize>); 3] = [(1, Some(0)), (2, Some(0)), (2, Some(1))];
+    const OVA3: [(usize, Option<usize>); 3] = [(0, None), (1, None), (2, None)];
+    const FLAT: [f64; 3] = [1.0 / 3.0; 3];
+
+    fn one(
+        margins: [f64; 3],
+        pairs: &[(usize, Option<usize>)],
+        aggregation: MulticlassAggregation,
+        priors: &[f64],
+    ) -> usize {
+        let m: Vec<Vec<f64>> = margins.iter().map(|v| vec![*v]).collect();
+        aggregate(&m, pairs, 3, aggregation, priors)[0]
+    }
+
+    #[test]
+    fn class_pairs_ovo_and_ova() {
+        assert_eq!(class_pairs(3, MulticlassStrategy::ovo), OVO3.to_vec());
+        assert_eq!(class_pairs(3, MulticlassStrategy::ova), OVA3.to_vec());
+        assert_eq!(class_pairs(4, MulticlassStrategy::ovo).len(), 6);
+    }
+
+    #[test]
+    fn ovo_clear_majority() {
+        // 1 beats 0, 0 beats 2 is false (2 beats 0)... margins: (1v0)=+1, (2v0)=-1, (2v1)=-1
+        // votes: class1 gets 2 (first and third), class0 gets 1.
+        for agg in [
+            MulticlassAggregation::vote,
+            MulticlassAggregation::vote_tie_break,
+        ] {
+            assert_eq!(one([1.0, -1.0, -1.0], &OVO3, agg, &FLAT), 1);
+        }
+    }
+
+    #[test]
+    fn ovo_cycle_is_broken_by_confidence() {
+        // 1 beats 0 (0.2), 0 beats 2 (3.0), 2 beats 1 (0.5): one vote each.
+        let margins = [0.2, -3.0, 0.5];
+        assert_eq!(
+            one(margins, &OVO3, MulticlassAggregation::vote_tie_break, &FLAT),
+            0
+        );
+    }
+
+    #[test]
+    fn ovo_plain_vote_tie_goes_to_prior_then_index() {
+        let margins = [0.2, -3.0, 0.5];
+        assert_eq!(
+            one(
+                margins,
+                &OVO3,
+                MulticlassAggregation::vote,
+                &[0.2, 0.3, 0.5]
+            ),
+            2
+        );
+        assert_eq!(one(margins, &OVO3, MulticlassAggregation::vote, &FLAT), 0);
+    }
+
+    #[test]
+    fn ovo_maximization_uses_signed_sums() {
+        // signed: class0 = -0.2 + 3.0 = 2.8, class1 = 0.2 - 0.5, class2 = -3.0 + 0.5
+        assert_eq!(
+            one(
+                [0.2, -3.0, 0.5],
+                &OVO3,
+                MulticlassAggregation::maximization,
+                &FLAT
+            ),
+            0
+        );
+    }
+
+    #[test]
+    fn ova_single_claim_wins() {
+        for agg in [
+            MulticlassAggregation::vote,
+            MulticlassAggregation::vote_tie_break,
+            MulticlassAggregation::maximization,
+        ] {
+            assert_eq!(one([-1.0, 2.0, -0.5], &OVA3, agg, &FLAT), 1);
+        }
+    }
+
+    #[test]
+    fn ova_several_claims_use_confidence() {
+        let margins = [0.5, 2.0, -1.0];
+        assert_eq!(
+            one(margins, &OVA3, MulticlassAggregation::vote_tie_break, &FLAT),
+            1
+        );
+        // Plain vote cannot separate the two claimants: prior decides.
+        assert_eq!(
+            one(
+                margins,
+                &OVA3,
+                MulticlassAggregation::vote,
+                &[0.6, 0.2, 0.2]
+            ),
+            0
+        );
+    }
+
+    #[test]
+    fn ova_no_claim_takes_least_negative() {
+        let margins = [-2.0, -0.1, -1.0];
+        assert_eq!(
+            one(margins, &OVA3, MulticlassAggregation::vote_tie_break, &FLAT),
+            1
+        );
+        assert_eq!(
+            one(margins, &OVA3, MulticlassAggregation::maximization, &FLAT),
+            1
+        );
+        // Plain vote has no information: the most frequent class.
+        assert_eq!(
+            one(
+                margins,
+                &OVA3,
+                MulticlassAggregation::vote,
+                &[0.2, 0.2, 0.6]
+            ),
+            2
+        );
+    }
+
+    #[test]
+    fn prediction_does_not_depend_on_other_samples() {
+        let together = aggregate(
+            &[vec![0.2, 5.0], vec![-3.0, 1.0], vec![0.5, -4.0]],
+            &OVO3,
+            3,
+            MulticlassAggregation::vote_tie_break,
+            &FLAT,
+        );
+        let alone = one(
+            [0.2, -3.0, 0.5],
+            &OVO3,
+            MulticlassAggregation::vote_tie_break,
+            &FLAT,
+        );
+        assert_eq!(together[0], alone);
+    }
+
+    #[test]
+    fn metrics_on_a_known_confusion_matrix() {
+        // true:  0 0 0 0 1 1 1 2 2 2, plus one unlabelled sample
+        let y = vec![0., 0., 0., 0., 1., 1., 1., 2., 2., 2., UNKNOWN_CLASS];
+        let predicted = vec![0, 0, 0, 1, 1, 1, 2, 2, 2, 0, 0];
+        let m = compute_metrics(&predicted, &y, 3);
+        assert_eq!(m.n, 10);
+        assert_eq!(
+            m.confusion,
+            vec![vec![3, 1, 0], vec![0, 2, 1], vec![1, 0, 2]]
+        );
+        assert!((m.accuracy - 0.7).abs() < 1e-12);
+        let recall = [0.75, 2.0 / 3.0, 2.0 / 3.0];
+        let precision = [0.75, 2.0 / 3.0, 2.0 / 3.0];
+        let f1: f64 = recall
+            .iter()
+            .zip(precision.iter())
+            .map(|(r, p)| 2.0 * r * p / (r + p))
+            .sum::<f64>()
+            / 3.0;
+        assert!((m.balanced_accuracy - recall.iter().sum::<f64>() / 3.0).abs() < 1e-12);
+        assert!((m.macro_f1 - f1).abs() < 1e-12);
+    }
+
+    #[test]
+    fn metrics_when_a_class_is_never_predicted() {
+        let y = vec![0., 0., 1., 1., 2., 2.];
+        let predicted = vec![0, 0, 1, 1, 0, 1];
+        let m = compute_metrics(&predicted, &y, 3);
+        assert_eq!(m.confusion[2], vec![1, 1, 0]);
+        assert!((m.accuracy - 4.0 / 6.0).abs() < 1e-12);
+        assert_eq!(m.precision[2], 0.0);
+        assert_eq!(m.recall[2], 0.0);
+        assert!((m.balanced_accuracy - 2.0 / 3.0).abs() < 1e-12);
+    }
+
+    fn toy_multiclass() -> Data {
+        let mut data = Data::new();
+        data.multiclass = true;
+        data.classes = vec!["a".into(), "b".into(), "c".into()];
+        data.features = vec!["f0".into(), "f1".into()];
+        data.feature_len = 2;
+        data.y = vec![0., 1., 2., UNKNOWN_CLASS, 2., 0.];
+        data.sample_len = data.y.len();
+        data.samples = (0..data.sample_len).map(|i| format!("s{}", i)).collect();
+        for i in 0..data.sample_len {
+            data.X.insert((i, 0), i as f64);
+        }
+        data
+    }
+
+    #[test]
+    fn binary_view_one_vs_one() {
+        let data = toy_multiclass();
+        let view = binary_view(&data, 2, Some(0));
+        assert!(!view.multiclass);
+        assert_eq!(view.classes, vec!["a", "c"]);
+        assert_eq!(view.samples, vec!["s0", "s2", "s4", "s5"]);
+        assert_eq!(view.y, vec![0., 1., 1., 0.]);
+        assert_eq!(view.X.get(&(1, 0)), Some(&2.0));
+    }
+
+    #[test]
+    fn binary_view_one_vs_all_drops_only_unlabelled() {
+        let data = toy_multiclass();
+        let view = binary_view(&data, 1, None);
+        assert_eq!(view.classes, vec!["rest", "b"]);
+        assert_eq!(view.sample_len, 5);
+        assert_eq!(view.y, vec![0., 1., 0., 0., 0.]);
+    }
+}

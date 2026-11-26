@@ -3,7 +3,7 @@ use clap::Parser;
 use flexi_logger::{FileSpec, Logger, WriteMode};
 use gpredomics::experiment::Experiment;
 use gpredomics::{cinfo, param};
-use log::{error, info};
+use log::{error, info, warn};
 use std::env;
 
 use signal_hook::{consts::signal::*, iterator::Signals};
@@ -166,6 +166,46 @@ fn main() {
         // Default: print the panic for debugging
         eprintln!("{}", info);
     }));
+
+    if param.general.is_multiclass() {
+        let thread_param = param.clone();
+        let handle = thread::spawn(move || {
+            gpredomics::multiclass::run_multiclass(&thread_param, running_clone)
+        });
+        let exp = match handle.join() {
+            Ok(exp) => exp,
+            Err(panic_info) => {
+                let msg = if let Some(s) = panic_info.downcast_ref::<String>() {
+                    s.clone()
+                } else if let Some(s) = panic_info.downcast_ref::<&str>() {
+                    s.to_string()
+                } else {
+                    "Unknown error".to_string()
+                };
+                error!("Execution failed: {}", msg);
+                logger.flush();
+                std::process::exit(1);
+            }
+        };
+        cinfo!(param.general.display_colorful, "{}", exp.display_results());
+        if param.general.csv_report {
+            warn!("csv_report is not available for multiclass runs yet.");
+        }
+        if param.general.save_exp != *"" {
+            let stem = param
+                .general
+                .save_exp
+                .rsplit_once('.')
+                .map(|(stem, _)| stem)
+                .unwrap_or(&param.general.save_exp);
+            let path = format!("{}_{}.json", timestamp, stem);
+            info!("Saving multiclass experiment to {}...", path);
+            exp.save_json(&path)
+                .expect("Error while exporting experiment");
+        }
+        logger.flush();
+        return;
+    }
 
     let thread_param = param.clone();
     let handle = thread::spawn(move || gpredomics::run(&thread_param, running_clone));

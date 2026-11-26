@@ -1,5 +1,6 @@
 use crate::data::PreselectionMethod;
 use crate::experiment::ImportanceAggregation;
+use crate::multiclass::{MulticlassAggregation, MulticlassStrategy};
 use crate::{beam::BeamMethod, voting::VotingMethod};
 use log::warn;
 use serde::{Deserialize, Serialize};
@@ -136,6 +137,10 @@ pub struct Param {
     /// Cross-validation parameters section
     #[serde(default)]
     pub cv: CV,
+
+    /// Multiclass parameters section (used when `general.task` is multiclass)
+    #[serde(default)]
+    pub multiclass: Multiclass,
 
     /// Genetic Algorithm parameters section
     #[serde(default)]
@@ -705,6 +710,33 @@ impl Default for GPU {
     }
 }
 
+/// Multiclass parameters
+#[derive(Debug, Serialize, Deserialize, Clone, PartialEq)]
+pub struct Multiclass {
+    /// Decomposition into binary problems: `ovo` (one per class pair) or `ova` (one per class).
+    #[serde(default = "multiclass_strategy_default")]
+    pub strategy: MulticlassStrategy,
+    /// Rule combining the sub-models: `vote`, `vote_tie_break` or `maximization`.
+    #[serde(default = "multiclass_aggregation_default")]
+    pub aggregation: MulticlassAggregation,
+}
+
+fn multiclass_strategy_default() -> MulticlassStrategy {
+    MulticlassStrategy::ovo
+}
+fn multiclass_aggregation_default() -> MulticlassAggregation {
+    MulticlassAggregation::vote_tie_break
+}
+
+impl Default for Multiclass {
+    fn default() -> Self {
+        Multiclass {
+            strategy: multiclass_strategy_default(),
+            aggregation: multiclass_aggregation_default(),
+        }
+    }
+}
+
 impl Default for Param {
     fn default() -> Self {
         serde_json::from_value(serde_json::json!({})).unwrap()
@@ -988,6 +1020,7 @@ fn check_unknown_params(yaml_value: &serde_yaml::Value) -> Result<(), String> {
         "data",
         "cv",
         "voting",
+        "multiclass",
         "ga",
         "beam",
         "mcmc",
@@ -1002,6 +1035,9 @@ fn check_unknown_params(yaml_value: &serde_yaml::Value) -> Result<(), String> {
     .iter()
     .cloned()
     .collect();
+
+    let valid_multiclass_keys: HashSet<&str> =
+        ["strategy", "aggregation"].iter().cloned().collect();
 
     let mut unknown_params = Vec::new();
 
@@ -1021,6 +1057,7 @@ fn check_unknown_params(yaml_value: &serde_yaml::Value) -> Result<(), String> {
                         "data" => &valid_data_keys,
                         "cv" => &valid_cv_keys,
                         "voting" => &valid_voting_keys,
+                        "multiclass" => &valid_multiclass_keys,
                         "ga" => &valid_ga_keys,
                         "beam" => &valid_beam_keys,
                         "mcmc" => &valid_mcmc_keys,
@@ -1187,8 +1224,8 @@ fn validate_task(param: &Param) -> Result<(), String> {
                 fit
             ))
         }
-        Some(TaskType::multiclass) => Err(
-            "task=multiclass is not implemented yet: only binary and regression can be trained."
+        Some(TaskType::multiclass) if param.general.cv => Err(
+            "task=multiclass does not support general.cv yet: use a holdout or a test set."
                 .to_string(),
         ),
         Some(_) => Ok(()),
@@ -1686,12 +1723,32 @@ mod tests {
     }
 
     #[test]
-    fn test_validate_task_multiclass_not_implemented() {
+    fn test_validate_task_multiclass() {
         let mut param = Param::default();
         param.general.task = Some(TaskType::multiclass);
         assert!(param.general.is_multiclass());
-        let err = validate(&mut param).unwrap_err();
-        assert!(err.contains("not implemented"));
+        assert!(validate(&mut param).is_ok());
+        assert_eq!(param.multiclass.strategy, MulticlassStrategy::ovo);
+        assert_eq!(
+            param.multiclass.aggregation,
+            MulticlassAggregation::vote_tie_break
+        );
+
+        param.general.cv = true;
+        assert!(validate(&mut param).unwrap_err().contains("general.cv"));
+    }
+
+    #[test]
+    fn test_multiclass_section_parses_from_yaml() {
+        let yaml = "general:\n  task: multiclass\nmulticlass:\n  strategy: ova\n  aggregation: maximization\n";
+        let value: serde_yaml::Value = serde_yaml::from_str(yaml).unwrap();
+        assert!(check_unknown_params(&value).is_ok());
+        let param: Param = serde_yaml::from_str(yaml).unwrap();
+        assert_eq!(param.multiclass.strategy, MulticlassStrategy::ova);
+        assert_eq!(
+            param.multiclass.aggregation,
+            MulticlassAggregation::maximization
+        );
     }
 
     #[test]
