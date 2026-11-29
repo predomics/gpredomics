@@ -1112,7 +1112,7 @@ pub fn grow(
     if !or_children.is_empty() {
         debug!("{} clause (OR) models generated", or_children.len());
         new_pop.individuals.extend(or_children);
-        let clones = new_pop.remove_clone();
+        let clones = remove_equivalent_models(&mut new_pop);
         debug!(
             "{} duplicated models removed after merging OR models",
             clones
@@ -1182,6 +1182,32 @@ pub fn increment(
     );
 
     combine_with_best(best_combinations.clone(), &features_to_keep)
+}
+
+/// Removes the models of a level that are the same model as an earlier one, and returns how many.
+///
+/// The hash of a model covers its features (and its clauses once one groups several features),
+/// not its language or data type. A level holds every combination in each requested language and
+/// data type, so deduplicating on the hash alone would keep only the first of those variants,
+/// dropping for instance the `prev` and `log` versions of every model. Two models are the same
+/// only when hash, data type and language agree, where an OR model made of singleton clauses
+/// counts as its base language (it computes exactly the base-language model).
+fn remove_equivalent_models(pop: &mut Population) -> usize {
+    let mut seen: HashSet<(u64, u8, u8)> = HashSet::with_capacity(pop.individuals.len());
+    let before = pop.individuals.len();
+    pop.individuals.retain(|ind| {
+        let grouped = ind
+            .clauses
+            .as_ref()
+            .map_or(false, |clauses| clauses.iter().any(|c| c.len() > 1));
+        let lang = if grouped {
+            ind.language
+        } else {
+            base_language(ind.language)
+        };
+        seen.insert((ind.hash, lang, ind.data_type))
+    });
+    before - pop.individuals.len()
 }
 
 /// Returns true when at least one OR (clause) language is requested in `general.language`.
@@ -2871,5 +2897,66 @@ mod or_language_tests {
         let children = grow_or(&best, &[1, 3], &d, 3, &p);
         // 5 parents × 2 features × (alone + merge) = 20 children before deduplication
         assert_eq!(children.len(), 20);
+    }
+}
+
+#[cfg(test)]
+mod equivalent_models_tests {
+    use super::*;
+    use crate::individual::{
+        BINARY_OR_LANG, LOG_TYPE, PREVALENCE_TYPE, RAW_TYPE, TERNARY_LANG, TERNARY_OR_LANG,
+    };
+
+    fn model(language: u8, data_type: u8, clauses: Option<Vec<Vec<usize>>>) -> Individual {
+        let mut ind = Individual::new();
+        ind.features = [(1usize, 1i8), (2, 1), (3, -1)].into_iter().collect();
+        ind.k = 3;
+        ind.language = language;
+        ind.data_type = data_type;
+        ind.clauses = clauses;
+        ind.compute_hash();
+        ind
+    }
+
+    #[test]
+    fn data_type_and_language_variants_are_kept() {
+        let singletons = Some(vec![vec![1], vec![2], vec![3]]);
+        let grouped = Some(vec![vec![1, 2], vec![3]]);
+        let mut pop = Population {
+            individuals: vec![
+                model(TERNARY_LANG, RAW_TYPE, None),
+                model(TERNARY_LANG, PREVALENCE_TYPE, None),
+                model(TERNARY_LANG, LOG_TYPE, None),
+                // same model as the first: singleton clauses compute the ternary model
+                model(TERNARY_OR_LANG, RAW_TYPE, singletons.clone()),
+                // a real clause model, in two data types
+                model(TERNARY_OR_LANG, RAW_TYPE, grouped.clone()),
+                model(TERNARY_OR_LANG, LOG_TYPE, grouped.clone()),
+                // exact repeat of the previous one
+                model(TERNARY_OR_LANG, LOG_TYPE, grouped.clone()),
+                // same clauses, another OR language: a different model
+                model(BINARY_OR_LANG, RAW_TYPE, grouped),
+            ],
+        };
+        // all eight share the feature set, and the first four share the hash
+        assert_eq!(pop.individuals[0].hash, pop.individuals[3].hash);
+        let removed = remove_equivalent_models(&mut pop);
+        assert_eq!(removed, 2);
+        let kept: Vec<(u8, u8)> = pop
+            .individuals
+            .iter()
+            .map(|i| (i.language, i.data_type))
+            .collect();
+        assert_eq!(
+            kept,
+            vec![
+                (TERNARY_LANG, RAW_TYPE),
+                (TERNARY_LANG, PREVALENCE_TYPE),
+                (TERNARY_LANG, LOG_TYPE),
+                (TERNARY_OR_LANG, RAW_TYPE),
+                (TERNARY_OR_LANG, LOG_TYPE),
+                (BINARY_OR_LANG, RAW_TYPE),
+            ]
+        );
     }
 }
