@@ -1,6 +1,6 @@
 use crate::data::PreselectionMethod;
 use crate::experiment::ImportanceAggregation;
-use crate::multiclass::{MulticlassAggregation, MulticlassStrategy};
+use crate::multiclass::{MulticlassAggregation, MulticlassSharing, MulticlassStrategy};
 use crate::{beam::BeamMethod, voting::VotingMethod};
 use log::warn;
 use serde::{Deserialize, Serialize};
@@ -722,6 +722,10 @@ pub struct Multiclass {
     /// Rule combining the sub-models: `vote`, `vote_tie_break` or `maximization`.
     #[serde(default = "multiclass_aggregation_default")]
     pub aggregation: MulticlassAggregation,
+    /// How far the sub-models must use the same variables: `unconstrained`,
+    /// `semi_constrained` (a shared core) or `fully_constrained` (one support for all).
+    #[serde(default)]
+    pub sharing: MulticlassSharing,
 }
 
 fn multiclass_strategy_default() -> MulticlassStrategy {
@@ -736,6 +740,7 @@ impl Default for Multiclass {
         Multiclass {
             strategy: multiclass_strategy_default(),
             aggregation: multiclass_aggregation_default(),
+            sharing: MulticlassSharing::default(),
         }
     }
 }
@@ -1040,8 +1045,10 @@ fn check_unknown_params(yaml_value: &serde_yaml::Value) -> Result<(), String> {
     .cloned()
     .collect();
 
-    let valid_multiclass_keys: HashSet<&str> =
-        ["strategy", "aggregation"].iter().cloned().collect();
+    let valid_multiclass_keys: HashSet<&str> = ["strategy", "aggregation", "sharing"]
+        .iter()
+        .cloned()
+        .collect();
 
     let mut unknown_params = Vec::new();
 

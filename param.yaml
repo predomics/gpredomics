@@ -67,6 +67,7 @@ importance:
 multiclass:                                   # Used only when general.task is multiclass. One binary run (general.algo) per sub-problem.
   strategy: ovo                               # ovo: one sub-model per pair of classes. ova: one sub-model per class against all the others.
   aggregation: vote_tie_break                 # vote, vote_tie_break (ties broken by the confidence of the votes) or maximization (largest summed signed confidence).
+  sharing: unconstrained                      # unconstrained: each sub-model picks its own variables. semi_constrained: the variables found in at least two sub-models form a core that every sub-model uses, plus a few of its own. fully_constrained: every sub-model uses all the variables found by any of them.
 
 voting:
   vote: false                                 # Should voting be activated?

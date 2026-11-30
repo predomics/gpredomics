@@ -7,13 +7,14 @@
 
 use crate::data::{Data, UNKNOWN_CLASS};
 use crate::experiment::Experiment;
-use crate::individual::Individual;
+use crate::individual::{base_language, Individual, RATIO_LANG, TERNARY_LANG};
+use crate::param::FitFunction;
 use crate::param::{Param, TaskType};
 use log::{info, warn};
 use rand::SeedableRng;
 use rand_chacha::ChaCha8Rng;
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::sync::atomic::AtomicBool;
 use std::sync::Arc;
 
@@ -37,6 +38,20 @@ pub enum MulticlassAggregation {
     vote_tie_break,
     /// The class with the largest summed signed confidence wins.
     maximization,
+}
+
+/// How far the sub-models of a multiclass model must use the same variables.
+#[derive(Debug, Serialize, Deserialize, Clone, Copy, PartialEq, Eq, Default)]
+#[allow(non_camel_case_types)]
+pub enum MulticlassSharing {
+    /// Each sub-model keeps the variables its own search selected.
+    #[default]
+    unconstrained,
+    /// The variables selected by at least two sub-models form a core that every
+    /// sub-model uses, completed by a few variables of its own.
+    semi_constrained,
+    /// Every sub-model uses all the variables selected by any sub-model.
+    fully_constrained,
 }
 
 /// One binary sub-model of a multiclass model.
@@ -310,6 +325,12 @@ pub struct MulticlassModel {
     pub classes: Vec<String>,
     /// Class frequencies in the training data, used to settle remaining ties.
     pub class_priors: Vec<f64>,
+    /// Variable-sharing regime the sub-models were built under.
+    #[serde(default)]
+    pub sharing: MulticlassSharing,
+    /// Variables every sub-model was made to use (empty when unconstrained), sorted.
+    #[serde(default)]
+    pub core_features: Vec<usize>,
     /// The binary sub-models.
     pub submodels: Vec<SubModel>,
 }
@@ -551,6 +572,181 @@ fn std_dev(values: &[f64]) -> f64 {
     (values.iter().map(|v| (v - mean).powi(2)).sum::<f64>() / values.len() as f64).sqrt()
 }
 
+/// A sub-model from a binary model and the training view it was learned on.
+fn make_submodel(
+    positive: usize,
+    negative: Option<usize>,
+    individual: Individual,
+    view: &Data,
+) -> SubModel {
+    let scores = individual.evaluate(view);
+    let margins: Vec<f64> = scores
+        .iter()
+        .map(|v| v - individual.cls.threshold)
+        .collect();
+    SubModel {
+        positive,
+        negative,
+        individual,
+        margin_sd: std_dev(&margins),
+        feature_means: view.feature_means.clone(),
+        feature_stds: view.feature_stds.clone(),
+    }
+}
+
+/// A model that uses exactly the variables of `support` on a binary view.
+///
+/// Each variable gets the sign of its association with the positive class in the
+/// view (mean in the positive class against mean in the negative class), in the
+/// data type of `template`. The model is a ratio if `template` is one, a ternary
+/// model otherwise, since a variable forced into a sub-model can be associated
+/// with either class. The threshold is the one that optimises `fit` on the view.
+fn fixed_support_model(
+    template: &Individual,
+    support: &BTreeSet<usize>,
+    view: &Data,
+    fit: &FitFunction,
+    k_penalty: f64,
+) -> Individual {
+    let mut model = Individual::new();
+    model.language = if base_language(template.language) == RATIO_LANG {
+        RATIO_LANG
+    } else {
+        TERNARY_LANG
+    };
+    model.data_type = template.data_type;
+    model.epsilon = template.epsilon;
+    model.epoch = template.epoch;
+    for &feature in support {
+        let (mut sums, mut counts) = ([0.0f64; 2], [0usize; 2]);
+        for (sample, &y) in view.y.iter().enumerate() {
+            if y == 0.0 || y == 1.0 {
+                let class = y as usize;
+                sums[class] += view.X.get(&(sample, feature)).copied().unwrap_or(0.0);
+                counts[class] += 1;
+            }
+        }
+        let mean = |c: usize| {
+            if counts[c] > 0 {
+                sums[c] / counts[c] as f64
+            } else {
+                0.0
+            }
+        };
+        model
+            .features
+            .insert(feature, if mean(1) >= mean(0) { 1 } else { -1 });
+    }
+    model.count_k();
+    model.compute_hash();
+    let objective = model.compute_roc_and_metrics(view, fit, None).5;
+    model.fit = objective - k_penalty * model.k as f64;
+    model
+}
+
+/// Largest model size the search of `param` may return, or `fallback` for an
+/// algorithm without such a limit.
+fn k_budget(param: &Param, fallback: usize) -> usize {
+    match param.general.algo.as_str() {
+        "ga" => param.ga.k_max,
+        "beam" => param.beam.k_stop,
+        "aco" => param.aco.k_max,
+        "sa" => param.sa.k_max,
+        "ils" => param.ils.k_max,
+        _ => fallback,
+    }
+}
+
+/// Rebuilds the sub-models under the variable-sharing regime of `param`.
+///
+/// `submodels` come from independent searches (the unconstrained regime) and
+/// `experiments[s].train_data` is the training view of sub-model `s`. Returns the
+/// variables every sub-model now uses, sorted (empty when nothing was changed).
+///
+/// * `fully_constrained`: every sub-model uses the union of the variables of all
+///   sub-models.
+/// * `semi_constrained`: the variables found in at least two sub-models form the
+///   core. Each sub-model uses the core and then takes back, one at a time, the
+///   variable of its own that improves its penalised fit most, while it improves
+///   and within the size limit of the search. With an empty core the sub-models
+///   are left as they are.
+fn apply_sharing(
+    submodels: &mut [SubModel],
+    experiments: &[Experiment],
+    param: &Param,
+) -> Vec<usize> {
+    let sharing = param.multiclass.sharing;
+    if sharing == MulticlassSharing::unconstrained || submodels.len() < 2 {
+        return Vec::new();
+    }
+    let supports: Vec<BTreeSet<usize>> = submodels
+        .iter()
+        .map(|s| s.individual.features.keys().copied().collect())
+        .collect();
+    let mut occurrences: HashMap<usize, usize> = HashMap::new();
+    for support in &supports {
+        for &f in support {
+            *occurrences.entry(f).or_insert(0) += 1;
+        }
+    }
+    let min_occurrences = if sharing == MulticlassSharing::fully_constrained {
+        1
+    } else {
+        2
+    };
+    let core: BTreeSet<usize> = occurrences
+        .iter()
+        .filter(|(_, &n)| n >= min_occurrences)
+        .map(|(&f, _)| f)
+        .collect();
+    if core.is_empty() {
+        warn!("Multiclass sharing: no variable is shared by two sub-models, the sub-models are left unconstrained");
+        return Vec::new();
+    }
+    let largest = supports.iter().map(|s| s.len()).max().unwrap_or(0);
+    let budget = k_budget(param, largest).max(largest);
+    let fit = &param.general.fit;
+    let k_penalty = param.general.k_penalty;
+
+    for (s, submodel) in submodels.iter_mut().enumerate() {
+        let view = &experiments[s].train_data;
+        let template = submodel.individual.clone();
+        let build = |support: &BTreeSet<usize>| {
+            fixed_support_model(&template, support, view, fit, k_penalty)
+        };
+        let mut support = core.clone();
+        let mut best = build(&support);
+        if sharing == MulticlassSharing::semi_constrained {
+            let mut own: Vec<usize> = supports[s].difference(&core).copied().collect();
+            while support.len() < budget && !own.is_empty() {
+                let mut candidate: Option<(usize, Individual)> = None;
+                for (pos, &f) in own.iter().enumerate() {
+                    let mut tried = support.clone();
+                    tried.insert(f);
+                    let model = build(&tried);
+                    if candidate.as_ref().map_or(true, |(_, m)| model.fit > m.fit) {
+                        candidate = Some((pos, model));
+                    }
+                }
+                match candidate {
+                    Some((pos, model)) if model.fit > best.fit => {
+                        support.insert(own.remove(pos));
+                        best = model;
+                    }
+                    _ => break,
+                }
+            }
+        }
+        *submodel = make_submodel(submodel.positive, submodel.negative, best, view);
+    }
+    info!(
+        "Multiclass sharing {:?}: {} variables used by every sub-model",
+        sharing,
+        core.len()
+    );
+    core.into_iter().collect()
+}
+
 /// Parameters of the binary run of one sub-problem.
 fn sub_param(param: &Param, classes: &[String]) -> Param {
     let mut sub = param.clone();
@@ -694,27 +890,23 @@ pub fn run_multiclass_on_data(
             });
         // Make sure the threshold is the one that optimises the fit on this view.
         individual.compute_roc_and_metrics(&exp.train_data, &sub.general.fit, None);
-        let scores = individual.evaluate(&exp.train_data);
-        let margins: Vec<f64> = scores
-            .iter()
-            .map(|v| v - individual.cls.threshold)
-            .collect();
-        submodels.push(SubModel {
+        submodels.push(make_submodel(
             positive,
             negative,
             individual,
-            margin_sd: std_dev(&margins),
-            feature_means: exp.train_data.feature_means.clone(),
-            feature_stds: exp.train_data.feature_stds.clone(),
-        });
+            &exp.train_data,
+        ));
         sub_experiments.push(exp);
     }
 
+    let core_features = apply_sharing(&mut submodels, &sub_experiments, param);
     let model = MulticlassModel {
         strategy,
         aggregation: param.multiclass.aggregation,
         classes: data.classes.clone(),
         class_priors,
+        sharing: param.multiclass.sharing,
+        core_features,
         submodels,
     };
     let step = std::time::Instant::now();
@@ -765,6 +957,13 @@ impl MulticlassExperiment {
             model.aggregation,
             model.submodels.len()
         ));
+        if model.sharing != MulticlassSharing::unconstrained {
+            text.push_str(&format!(
+                "Sharing: {:?} ({} variables used by every sub-model)\n",
+                model.sharing,
+                model.core_features.len()
+            ));
+        }
         text.push_str(&format!(
             "Distinct features: {} ({} shared by at least two sub-models)\n\n",
             model.k(),
@@ -1231,5 +1430,139 @@ mod tests {
         let second = run(marked_classes(12, 3), None, &param);
         assert!(first.cv == second.cv);
         assert!(first.model == second.model);
+    }
+
+    /// Like `marked_classes`, with one more variable (12) high in classes b and c:
+    /// it separates a from b and a from c, so two one-vs-one sub-models can share it.
+    fn classes_with_a_shared_marker(per_class: usize, seed: u64) -> Data {
+        use rand::Rng;
+        let mut rng = ChaCha8Rng::seed_from_u64(seed + 100);
+        let mut data = marked_classes(per_class, seed);
+        data.feature_len = 13;
+        data.features.push("f12".into());
+        for i in 0..data.sample_len {
+            let level = if i / per_class == 0 { 1.0 } else { 9.0 };
+            data.X.insert((i, 12), level + rng.gen::<f64>());
+        }
+        data
+    }
+
+    fn supports(exp: &MulticlassExperiment) -> Vec<BTreeSet<usize>> {
+        exp.model
+            .submodels
+            .iter()
+            .map(|s| s.individual.features.keys().copied().collect())
+            .collect()
+    }
+
+    #[test]
+    fn unconstrained_is_the_default_and_records_no_core() {
+        let exp = run(classes_with_a_shared_marker(20, 1), None, &beam_param());
+        assert_eq!(exp.model.sharing, MulticlassSharing::unconstrained);
+        assert!(exp.model.core_features.is_empty());
+    }
+
+    #[test]
+    fn fully_constrained_gives_every_sub_model_the_same_variables() {
+        let free = run(classes_with_a_shared_marker(20, 1), None, &beam_param());
+        let union: BTreeSet<usize> = supports(&free).into_iter().flatten().collect();
+
+        let mut param = beam_param();
+        param.multiclass.sharing = MulticlassSharing::fully_constrained;
+        let exp = run(classes_with_a_shared_marker(20, 1), None, &param);
+        for support in supports(&exp) {
+            assert_eq!(support, union);
+        }
+        assert_eq!(
+            exp.model.core_features,
+            union.iter().copied().collect::<Vec<_>>()
+        );
+        assert_eq!(exp.model.k(), union.len());
+        // signs follow the association in each sub-problem: the marker of the positive
+        // class is positive, the marker of the negative class negative
+        for sub in &exp.model.submodels {
+            for (&f, &sign) in &sub.individual.features {
+                if f < 6 && f / 2 == sub.positive {
+                    assert_eq!(
+                        sign, 1,
+                        "feature {} in {} vs {:?}",
+                        f, sub.positive, sub.negative
+                    );
+                }
+                if f < 6 && Some(f / 2) == sub.negative {
+                    assert_eq!(
+                        sign, -1,
+                        "feature {} in {} vs {:?}",
+                        f, sub.positive, sub.negative
+                    );
+                }
+            }
+            assert!(sub.margin_sd > 0.0);
+        }
+        assert!(exp.display_results().contains("Sharing: fully_constrained"));
+    }
+
+    #[test]
+    fn semi_constrained_puts_the_shared_variables_in_every_sub_model() {
+        let free = run(classes_with_a_shared_marker(20, 1), None, &beam_param());
+        let before = supports(&free);
+        let mut seen: HashMap<usize, usize> = HashMap::new();
+        for support in &before {
+            for &f in support {
+                *seen.entry(f).or_insert(0) += 1;
+            }
+        }
+        let core: BTreeSet<usize> = seen
+            .iter()
+            .filter(|(_, &n)| n >= 2)
+            .map(|(&f, _)| f)
+            .collect();
+        assert!(
+            !core.is_empty(),
+            "the data are built so that sub-models share a variable"
+        );
+
+        let mut param = beam_param();
+        param.multiclass.sharing = MulticlassSharing::semi_constrained;
+        let exp = run(classes_with_a_shared_marker(20, 1), None, &param);
+        assert_eq!(
+            exp.model.core_features,
+            core.iter().copied().collect::<Vec<_>>()
+        );
+        for (s, support) in supports(&exp).iter().enumerate() {
+            assert!(support.is_superset(&core));
+            // what is not core comes from the sub-model's own search, within the size limit
+            assert!(support.difference(&core).all(|f| before[s].contains(f)));
+            assert!(support.len() <= param.beam.k_stop.max(before[s].len()));
+        }
+        assert_eq!(exp.train_metrics.accuracy, 1.0);
+    }
+
+    #[test]
+    fn semi_constrained_without_a_shared_variable_changes_nothing() {
+        let mut param = beam_param();
+        param.beam.k_stop = 1;
+        let free = run(marked_classes(20, 1), None, &param);
+        let shared = free.model.shared_features();
+        param.multiclass.sharing = MulticlassSharing::semi_constrained;
+        let exp = run(marked_classes(20, 1), None, &param);
+        if shared.is_empty() {
+            assert!(exp.model.core_features.is_empty());
+            assert_eq!(supports(&exp), supports(&free));
+        }
+    }
+
+    #[test]
+    fn sharing_parses_from_yaml() {
+        let param: Param =
+            serde_yaml::from_str("multiclass:\n  sharing: semi_constrained\n").unwrap();
+        assert_eq!(
+            param.multiclass.sharing,
+            MulticlassSharing::semi_constrained
+        );
+        assert_eq!(
+            Param::default().multiclass.sharing,
+            MulticlassSharing::unconstrained
+        );
     }
 }
