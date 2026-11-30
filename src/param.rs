@@ -1240,10 +1240,6 @@ pub fn validate_task(param: &Param) -> Result<(), String> {
                 fit
             ))
         }
-        Some(TaskType::multiclass) if param.general.cv => Err(
-            "task=multiclass does not support general.cv yet: use a holdout or a test set."
-                .to_string(),
-        ),
         Some(_) => Ok(()),
     }
 }
@@ -1766,8 +1762,9 @@ mod tests {
             MulticlassAggregation::vote_tie_break
         );
 
+        // cross-validation wraps the whole multiclass procedure
         param.general.cv = true;
-        assert!(validate(&mut param).unwrap_err().contains("general.cv"));
+        assert!(validate(&mut param).is_ok());
     }
 
     #[test]

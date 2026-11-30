@@ -446,8 +446,100 @@ pub struct MulticlassExperiment {
     pub train_metrics: MulticlassMetrics,
     /// Metrics on the test data, if any.
     pub test_metrics: Option<MulticlassMetrics>,
+    /// Cross-validation of the whole procedure (`general.cv`), if it was asked for.
+    #[serde(default)]
+    pub cv: Option<MulticlassCv>,
     /// Wall-clock duration in seconds.
     pub execution_time: f64,
+}
+
+/// One fold of a multiclass cross-validation.
+#[derive(Serialize, Deserialize, Clone, PartialEq)]
+pub struct MulticlassFold {
+    /// The model learned on the training part of the fold.
+    pub model: MulticlassModel,
+    /// Metrics on the samples the fold's model was learned from.
+    pub train_metrics: MulticlassMetrics,
+    /// Metrics on the samples left out of the fold.
+    pub valid_metrics: MulticlassMetrics,
+}
+
+/// Mean and standard deviation of a metric over the folds.
+#[derive(Debug, Serialize, Deserialize, Clone, Copy, PartialEq, Default)]
+pub struct FoldStat {
+    /// Mean over the folds.
+    pub mean: f64,
+    /// Standard deviation over the folds (population formula).
+    pub sd: f64,
+}
+
+/// Cross-validation of a multiclass run: the whole procedure (decomposition,
+/// sub-model search, aggregation) is repeated on each training part and scored on
+/// the samples left out.
+#[derive(Serialize, Deserialize, Clone, PartialEq)]
+pub struct MulticlassCv {
+    /// The folds, in order.
+    pub folds: Vec<MulticlassFold>,
+    /// Accuracy on the left-out samples.
+    pub accuracy: FoldStat,
+    /// Balanced accuracy on the left-out samples.
+    pub balanced_accuracy: FoldStat,
+    /// Macro F1 on the left-out samples.
+    pub macro_f1: FoldStat,
+    /// Accuracy on the training part of each fold.
+    pub train_accuracy: FoldStat,
+}
+
+fn fold_stat(values: &[f64]) -> FoldStat {
+    if values.is_empty() {
+        return FoldStat::default();
+    }
+    FoldStat {
+        mean: values.iter().sum::<f64>() / values.len() as f64,
+        sd: std_dev(values),
+    }
+}
+
+/// Cross-validates the multiclass procedure on `data` with `param.cv.outer_folds`
+/// stratified folds.
+fn cross_validate(data: &Data, param: &Param, running: Arc<AtomicBool>) -> MulticlassCv {
+    let mut rng = ChaCha8Rng::seed_from_u64(param.general.seed);
+    let folds = crate::cv::CV::new_from_param(data, param, &mut rng, param.cv.outer_folds);
+    let mut fold_param = param.clone();
+    fold_param.general.cv = false;
+
+    let n_folds = folds.training_sets.len();
+    let mut out = Vec::with_capacity(n_folds);
+    for (i, (train, valid)) in folds
+        .training_sets
+        .into_iter()
+        .zip(folds.validation_folds.into_iter())
+        .enumerate()
+    {
+        info!(
+            "Multiclass cross-validation fold {}/{}: {} training samples, {} left out",
+            i + 1,
+            n_folds,
+            train.sample_len,
+            valid.sample_len
+        );
+        let exp = run_multiclass_on_data(train, Some(valid), &fold_param, running.clone());
+        out.push(MulticlassFold {
+            model: exp.model,
+            train_metrics: exp.train_metrics,
+            valid_metrics: exp.test_metrics.unwrap_or_default(),
+        });
+    }
+    let of = |f: &dyn Fn(&MulticlassFold) -> f64| -> FoldStat {
+        fold_stat(&out.iter().map(f).collect::<Vec<f64>>())
+    };
+    MulticlassCv {
+        accuracy: of(&|f| f.valid_metrics.accuracy),
+        balanced_accuracy: of(&|f| f.valid_metrics.balanced_accuracy),
+        macro_f1: of(&|f| f.valid_metrics.macro_f1),
+        train_accuracy: of(&|f| f.train_metrics.accuracy),
+        folds: out,
+    }
 }
 
 /// Standard deviation of a slice (population formula); 0 for fewer than two values.
@@ -470,6 +562,8 @@ fn sub_param(param: &Param, classes: &[String]) -> Param {
     sub.data.inverse_classes = false;
     sub.data.holdout_ratio = 0.0;
     sub.voting.vote = false;
+    // Cross-validation is done around the whole multiclass procedure, not inside a sub-problem.
+    sub.general.cv = false;
     sub
 }
 
@@ -551,6 +645,11 @@ pub fn run_multiclass_on_data(
     );
     let start = std::time::Instant::now();
     let timestamp = chrono::Local::now().format("%Y-%m-%d_%H-%M-%S").to_string();
+    let cv = if param.general.cv {
+        Some(cross_validate(&data, param, running.clone()))
+    } else {
+        None
+    };
     let n_classes = data.n_classes();
     let strategy = param.multiclass.strategy;
     let pairs = class_pairs(n_classes, strategy);
@@ -645,6 +744,7 @@ pub fn run_multiclass_on_data(
         model,
         train_metrics,
         test_metrics,
+        cv,
         execution_time: start.elapsed().as_secs_f64(),
     }
 }
@@ -680,6 +780,28 @@ impl MulticlassExperiment {
         text.push_str(&line("Train", &self.train_metrics));
         if let Some(test) = &self.test_metrics {
             text.push_str(&line("Test", test));
+        }
+
+        if let Some(cv) = &self.cv {
+            text.push_str(&format!(
+                "\nCross-validation ({} folds; mean ± sd on the left-out samples)\n  accuracy={:.3} ± {:.3}  balanced_accuracy={:.3} ± {:.3}  macro_f1={:.3} ± {:.3}  (training accuracy {:.3} ± {:.3})\n",
+                cv.folds.len(),
+                cv.accuracy.mean, cv.accuracy.sd,
+                cv.balanced_accuracy.mean, cv.balanced_accuracy.sd,
+                cv.macro_f1.mean, cv.macro_f1.sd,
+                cv.train_accuracy.mean, cv.train_accuracy.sd
+            ));
+            for (i, fold) in cv.folds.iter().enumerate() {
+                text.push_str(&format!(
+                    "  fold {}: n={} accuracy={:.3} balanced_accuracy={:.3} macro_f1={:.3} features={}\n",
+                    i + 1,
+                    fold.valid_metrics.n,
+                    fold.valid_metrics.accuracy,
+                    fold.valid_metrics.balanced_accuracy,
+                    fold.valid_metrics.macro_f1,
+                    fold.model.k()
+                ));
+            }
         }
 
         let shown = self.test_metrics.as_ref().unwrap_or(&self.train_metrics);
@@ -1004,5 +1126,110 @@ mod tests {
         assert_eq!(view.classes, vec!["rest", "b"]);
         assert_eq!(view.sample_len, 5);
         assert_eq!(view.y, vec![0., 1., 0., 0., 0.]);
+    }
+
+    /// Three classes of `per_class` samples; class `c` is marked by features `2c` and
+    /// `2c + 1`, high in that class only. Six more features are noise.
+    fn marked_classes(per_class: usize, seed: u64) -> Data {
+        use rand::Rng;
+        let mut rng = ChaCha8Rng::seed_from_u64(seed);
+        let mut data = Data::new();
+        data.multiclass = true;
+        data.classes = vec!["a".into(), "b".into(), "c".into()];
+        data.feature_len = 12;
+        data.features = (0..12).map(|f| format!("f{}", f)).collect();
+        data.sample_len = 3 * per_class;
+        data.samples = (0..data.sample_len).map(|i| format!("s{}", i)).collect();
+        data.y = (0..data.sample_len)
+            .map(|i| (i / per_class) as f64)
+            .collect();
+        for i in 0..data.sample_len {
+            let class = i / per_class;
+            for f in 0..12 {
+                let level = if f < 6 && f / 2 == class { 5.0 } else { 1.0 };
+                data.X.insert((i, f), level + rng.gen::<f64>());
+            }
+        }
+        data
+    }
+
+    fn beam_param() -> Param {
+        let mut param = Param::default();
+        param.general.task = Some(crate::param::TaskType::multiclass);
+        param.general.algo = "beam".to_string();
+        param.general.language = "bin,ter".to_string();
+        param.general.data_type = "raw".to_string();
+        param.general.thread_number = 2;
+        param.general.display_colorful = false;
+        param.data.feature_minimal_prevalence_pct = 0.0;
+        param.beam.k_start = 1;
+        param.beam.k_stop = 2;
+        param.beam.max_nb_of_models = 500;
+        param
+    }
+
+    fn run(data: Data, test: Option<Data>, param: &Param) -> MulticlassExperiment {
+        run_multiclass_on_data(data, test, param, Arc::new(AtomicBool::new(true)))
+    }
+
+    #[test]
+    fn a_run_separates_marked_classes() {
+        let exp = run(
+            marked_classes(20, 1),
+            Some(marked_classes(8, 2)),
+            &beam_param(),
+        );
+        assert_eq!(exp.model.submodels.len(), 3);
+        assert_eq!(exp.train_metrics.accuracy, 1.0);
+        assert!(exp.test_metrics.as_ref().unwrap().accuracy >= 0.8);
+        assert!(exp.cv.is_none());
+    }
+
+    #[test]
+    fn cross_validation_scores_every_sample_once_on_a_model_that_did_not_see_it() {
+        let mut param = beam_param();
+        param.general.cv = true;
+        param.cv.outer_folds = 4;
+        let exp = run(marked_classes(20, 1), None, &param);
+
+        let cv = exp.cv.as_ref().expect("cross-validation was asked for");
+        assert_eq!(cv.folds.len(), 4);
+        // the folds partition the 60 samples, class proportions kept
+        assert_eq!(
+            cv.folds.iter().map(|f| f.valid_metrics.n).sum::<usize>(),
+            60
+        );
+        for fold in &cv.folds {
+            assert_eq!(fold.valid_metrics.n + fold.train_metrics.n, 60);
+            assert_eq!(fold.valid_metrics.n, 15);
+            let per_class: Vec<usize> = fold
+                .valid_metrics
+                .confusion
+                .iter()
+                .map(|row| row.iter().sum())
+                .collect();
+            assert_eq!(per_class, vec![5, 5, 5]);
+            assert_eq!(fold.model.submodels.len(), 3);
+        }
+        let accuracies: Vec<f64> = cv.folds.iter().map(|f| f.valid_metrics.accuracy).collect();
+        let mean = accuracies.iter().sum::<f64>() / 4.0;
+        assert!((cv.accuracy.mean - mean).abs() < 1e-12);
+        assert!(cv.accuracy.mean >= 0.8 && cv.accuracy.sd >= 0.0);
+        assert_eq!(cv.train_accuracy.mean, 1.0);
+
+        // the final model is still learned on all the samples
+        assert_eq!(exp.train_metrics.n, 60);
+        assert!(exp.display_results().contains("Cross-validation (4 folds"));
+    }
+
+    #[test]
+    fn cross_validation_is_reproducible() {
+        let mut param = beam_param();
+        param.general.cv = true;
+        param.cv.outer_folds = 3;
+        let first = run(marked_classes(12, 3), None, &param);
+        let second = run(marked_classes(12, 3), None, &param);
+        assert!(first.cv == second.cv);
+        assert!(first.model == second.model);
     }
 }
