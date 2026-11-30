@@ -1222,7 +1222,7 @@ pub fn validate(param: &mut Param) -> Result<(), String> {
 }
 
 /// Checks that an explicit `general.task` agrees with `general.fit`.
-fn validate_task(param: &Param) -> Result<(), String> {
+pub fn validate_task(param: &Param) -> Result<(), String> {
     let fit = &param.general.fit;
     match param.general.task {
         None => Ok(()),
