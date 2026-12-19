@@ -389,7 +389,7 @@ pub fn iterative_evolution(
         // Periodic quality reporting for scitq live monitoring (every 10 epochs)
         // print! → stdout (captured by scitq); info! → log file (visible locally)
         // Explicit flush needed: stdout is block-buffered in Docker pipes
-        if epoch > 0 && epoch % 10 == 0 {
+        if epoch > 0 && epoch % 10 == 0 && !pop.individuals.is_empty() {
             if let Some(td) = test_data.as_ref() {
                 let best = &pop.individuals[0];
                 let quality_line = format!(
@@ -406,11 +406,24 @@ pub fn iterative_evolution(
         // Stop critera
         let mut need_to_break = false;
 
-        let best_model = &pop.individuals[0];
-        if epoch >= param.ga.min_epochs {
-            if epoch.saturating_sub(best_model.epoch) + 1 > param.ga.max_age_best_model {
-                info!("Best model has reached limit age...");
-                need_to_break = true;
+        // Graceful stop if the population collapsed below the minimum viable size
+        if pop.individuals.len() < 2 {
+            warn!(
+                "Population collapsed to {} individual(s) (< 2) at epoch {}. \
+                 This usually means the selected feature set is too small to produce distinct viable models \
+                 (check data.feature_minimal_prevalence_pct, data.feature_maximal_adj_pvalue, language, k_min/k_max or your dataset). \
+                 Stopping evolution gracefully.",
+                pop.individuals.len(),
+                epoch
+            );
+            need_to_break = true;
+        } else {
+            let best_model = &pop.individuals[0];
+            if epoch >= param.ga.min_epochs {
+                if epoch.saturating_sub(best_model.epoch) + 1 > param.ga.max_age_best_model {
+                    info!("Best model has reached limit age...");
+                    need_to_break = true;
+                }
             }
         }
 
@@ -424,13 +437,20 @@ pub fn iterative_evolution(
             need_to_break = true;
         }
 
-        if param.general.keep_trace {
+        if param.general.keep_trace && !pop.individuals.is_empty() {
             populations.push(pop.clone())
         }
 
         if need_to_break {
             if populations.len() == 0 {
-                populations = vec![pop];
+                // Never return an empty population: fall back to the base
+                // population if the collapse happened on the first epoch.
+                if pop.individuals.is_empty() {
+                    error!("Population collapsed to 0 individual at first epoch. Returning the base population instead.");
+                    populations = vec![base_pop.clone()];
+                } else {
+                    populations = vec![pop];
+                }
             }
 
             // Always compute final metrics on the full dataset
@@ -495,6 +515,22 @@ pub fn evolve(
         } else {
             warn!("Only 1 Individual kept after filtration with diversity");
         }
+    }
+
+    // Check if there are enough parents for crossover
+    if new_pop.individuals.len() < 2 {
+        error!(
+            "Parent selection retained only {} individual(s) out of {} at epoch {} \
+             (elite {}%, niche {}%, random {}%); crossover needs 2 parents. \
+            Consider increasing the selection percentages or the number of selected features.",
+            new_pop.individuals.len(),
+            pop.individuals.len(),
+            epoch,
+            param.ga.select_elite_pct,
+            param.ga.select_niche_pct,
+            param.ga.select_random_pct
+        );
+        return new_pop;
     }
 
     // Generate children
@@ -636,51 +672,68 @@ fn select_parents(pop: &Population, param: &Param, rng: &mut ChaCha8Rng) -> Popu
 ///
 /// # Panics
 ///
-/// Panics if the number of parents is less than 2.
+/// Panics if fewer than 2 parents are provided
 pub fn crossover(parents: &Population, children_number: usize, rng: &mut ChaCha8Rng) -> Population {
     let mut children = Population::new();
 
     for _i in 0..children_number {
-        let [p1, p2] = parents
-            .individuals
-            .choose_multiple(rng, 2)
-            .collect::<Vec<_>>()
-            .try_into()
-            .expect("Vec must have exactly 2 elements");
+        match parents.individuals.len() {
+            n @ 0..=1 => {
+                error!(
+                    "crossover requires at least 2 parents, but only {} were provided.",
+                    n
+                );
+                panic!(
+                    "crossover requires at least 2 parents, but only {} were provided.",
+                    n
+                );
+            }
+            _ => {
+                // Normal crossover with 2 parents
+                let [p1, p2] = parents
+                    .individuals
+                    .choose_multiple(rng, 2)
+                    .collect::<Vec<_>>()
+                    .try_into()
+                    .expect("Vec must have exactly 2 elements");
 
-        let main_parent = *[p1, p2].choose(rng).unwrap();
-        let mut child = Individual::child(main_parent);
+                let main_parent = *[p1, p2].choose(rng).unwrap();
+                let mut child = Individual::child(main_parent);
 
-        let mut all_features: Vec<usize> = p1
-            .features
-            .keys()
-            .chain(p2.features.keys())
-            .copied()
-            .collect();
-        all_features.sort_unstable();
-        all_features.dedup();
+                let mut all_features: Vec<usize> = p1
+                    .features
+                    .keys()
+                    .chain(p2.features.keys())
+                    .copied()
+                    .collect();
+                all_features.sort_unstable();
+                all_features.dedup();
 
-        for &feature in &all_features {
-            let (parent, parent_lang) = if rng.gen_bool(0.5) {
-                (p1, p1.language)
-            } else {
-                (p2, p2.language)
-            };
+                for &feature in &all_features {
+                    let (parent, parent_lang) = if rng.gen_bool(0.5) {
+                        (p1, p1.language)
+                    } else {
+                        (p2, p2.language)
+                    };
 
-            if let Some(&val) = parent.features.get(&feature) {
-                let converted_val = if individual::needs_conversion(parent_lang, child.language) {
-                    individual::gene_convert_from_to(parent_lang, child.language, val)
-                } else {
-                    val
-                };
-                child.features.insert(feature, converted_val);
+                    if let Some(&val) = parent.features.get(&feature) {
+                        let converted_val =
+                            if individual::needs_conversion(parent_lang, child.language) {
+                                individual::gene_convert_from_to(parent_lang, child.language, val)
+                            } else {
+                                val
+                            };
+                        child.features.insert(feature, converted_val);
+                    }
+                }
+
+                child.count_k();
+                child.parents = Some(vec![p1.hash, p2.hash]);
+                children.individuals.push(child);
             }
         }
-
-        child.count_k();
-        child.parents = Some(vec![p1.hash, p2.hash]);
-        children.individuals.push(child);
     }
+
     children
 }
 
