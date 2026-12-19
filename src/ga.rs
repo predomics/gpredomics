@@ -1104,7 +1104,6 @@ fn create_gpu_assays_for_folds(
         (val_assay, train_assay)
     }).collect()
 }
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1782,6 +1781,32 @@ mod tests {
                 "Child should have parent information"
             );
         }
+    }
+
+    #[test]
+    #[should_panic(expected = "crossover requires at least 2 parents")]
+    fn test_crossover_with_zero_parents_panics() {
+        let empty_pop = Population::new();
+        let mut rng = ChaCha8Rng::seed_from_u64(42);
+        let _ = crossover(&empty_pop, 5, &mut rng);
+    }
+
+    #[test]
+    #[should_panic(expected = "crossover requires at least 2 parents")]
+    fn test_crossover_with_one_parent_panics() {
+        let mut pop = Population::new();
+        let mut parent = Individual::new();
+        parent.language = TERNARY_LANG;
+        parent.data_type = PREVALENCE_TYPE;
+        parent.features.insert(0, 1);
+        parent.features.insert(1, -1);
+        parent.k = 2;
+        parent.hash = 42;
+        pop.individuals.push(parent);
+
+        let mut rng = ChaCha8Rng::seed_from_u64(42);
+        // 1 parent is not enough: evolve soft-stops before calling crossover
+        let _ = crossover(&pop, 10, &mut rng);
     }
 
     #[test]
@@ -3491,6 +3516,64 @@ mod tests {
     }
 
     #[test]
+    fn test_evolve_with_no_parents_selected_returns_empty_population() {
+        let mut data = Data::new();
+        data.feature_selection = vec![0, 1, 2, 3, 4];
+        data.sample_len = 10;
+        data.feature_len = 5;
+
+        let pop = create_test_population(10, TERNARY_LANG, PREVALENCE_TYPE);
+        let mut param = create_test_params();
+        param.ga.population_size = 10;
+
+        // All selection percentages at 0 -> select_parents returns 0 parents
+        param.ga.select_elite_pct = 0.0;
+        param.ga.select_random_pct = 0.0;
+        param.ga.select_niche_pct = 0.0;
+
+        let mut rng = ChaCha8Rng::seed_from_u64(42);
+        let mut cv = None;
+
+        // Must not panic in crossover: evolve returns an empty population so
+        // that iterative_evolution soft-stops instead of looping or panicking.
+        let new_pop = evolve(pop, &data, &mut cv, &param, &vec![], &None, 1, &mut rng);
+
+        assert!(
+            new_pop.individuals.is_empty(),
+            "With 0 selected parents, evolve should return an empty population instead of panicking"
+        );
+    }
+
+    #[test]
+    fn test_evolve_with_one_parent_selected_returns_sub_minimal_population() {
+        let mut data = Data::new();
+        data.feature_selection = vec![0, 1, 2, 3, 4];
+        data.sample_len = 10;
+        data.feature_len = 5;
+
+        let pop = create_test_population(5, TERNARY_LANG, PREVALENCE_TYPE);
+        let mut param = create_test_params();
+        param.ga.population_size = 10;
+        // floor(5 * 20%) = 1 elite parent, no niche/random -> 1 parent total
+        param.ga.select_elite_pct = 20.0;
+        param.ga.select_random_pct = 0.0;
+        param.ga.select_niche_pct = 0.0;
+
+        let mut rng = ChaCha8Rng::seed_from_u64(42);
+        let mut cv = None;
+
+        // With only 1 parent, crossover would panic: evolve must return the
+        // sub-minimal parent population (< 2) so iterative_evolution soft-stops.
+        let new_pop = evolve(pop, &data, &mut cv, &param, &vec![], &None, 1, &mut rng);
+
+        assert!(
+            new_pop.individuals.len() < 2,
+            "With 1 selected parent, evolve should return a population below 2 (got {}) so evolution soft-stops",
+            new_pop.individuals.len()
+        );
+    }
+
+    #[test]
     fn test_evolve_epoch_stamping() {
         // Test that evolve properly stamps epoch on all children
         let mut data = Data::new();
@@ -3875,6 +3958,50 @@ mod tests {
             "Extreme diversity filtering (99.9%) should leave very few parents: {}",
             remaining_parents
         );
+    }
+
+    #[test]
+    fn test_iterative_evolution_soft_stops_when_population_collapses_to_one() {
+        // Simulates the collapse state with a tiny feature set:
+        // two identical individuals -> remove_clone leaves a single one.
+        // Such case should with initial unviable population should gracefully stop and return the initial population as the final population.
+        let mut data = Data::specific_test(40, 2);
+        let mut param = create_test_params();
+        param.data.feature_maximal_adj_pvalue = 1.0;
+        param.general.language = "bin".to_string();
+        param.ga.max_epochs = 50;
+        data.select_features(&param);
+
+        let mut base_pop = Population::new();
+        for i in 0..2 {
+            let mut ind = Individual::new();
+            ind.language = BINARY_LANG;
+            ind.data_type = PREVALENCE_TYPE;
+            ind.features.insert(0, 1);
+            ind.k = 1;
+            ind.fit = 0.6;
+            ind.hash = i as u64;
+            base_pop.individuals.push(ind);
+        }
+
+        let running = Arc::new(AtomicBool::new(true));
+        let mut rng = ChaCha8Rng::seed_from_u64(42);
+
+        let populations =
+            iterative_evolution(&base_pop, &mut data, None, &None, &param, running, &mut rng);
+
+        assert!(
+            !populations.is_empty(),
+            "Should return the traced populations"
+        );
+        let final_pop = &populations[populations.len() - 1];
+        assert!(
+            !final_pop.individuals.is_empty(),
+            "Final population must never be empty (falls back to the base population)"
+        );
+
+        base_pop.compute_all_metrics(&data, &param.general.fit);
+        assert_eq!(base_pop, *final_pop, "Final population should be the same as the base population when collapse occurs at first epoch");
     }
 
     #[test]
@@ -4263,6 +4390,124 @@ mod tests {
         assert_eq!(
             features1, features2,
             "Features should be identical across runs with same seed"
+        );
+    }
+
+    // Per-thread log capture, used only by the two soft-stop tests below so
+    // that tests running in parallel cannot steal each other's log lines.
+    // Each #[test] runs on its own thread, so a thread-local buffer isolates them.
+    thread_local! {
+        static LOG_CAPTURE: std::cell::RefCell<Vec<String>> = std::cell::RefCell::new(Vec::new());
+    }
+
+    struct CaptureLogger;
+    impl log::Log for CaptureLogger {
+        fn enabled(&self, _: &log::Metadata) -> bool {
+            true
+        }
+        fn log(&self, record: &log::Record) {
+            LOG_CAPTURE.with(|buf| {
+                buf.borrow_mut()
+                    .push(format!("[{}] {}", record.level(), record.args()));
+            });
+        }
+        fn flush(&self) {}
+    }
+    static CAPTURE_LOGGER: CaptureLogger = CaptureLogger;
+
+    /// Install the capture logger (only the first call succeeds process-wide).
+    fn init_capture_logger() {
+        if log::set_logger(&CAPTURE_LOGGER).is_ok() {
+            log::set_max_level(log::LevelFilter::Debug);
+        }
+    }
+
+    /// Drain the log lines captured on the current thread.
+    fn captured_logs() -> String {
+        LOG_CAPTURE.with(|buf| {
+            let mut buf = buf.borrow_mut();
+            let s = buf.join("\n");
+            buf.clear();
+            s
+        })
+    }
+
+    #[test]
+    fn test_ga_few_features_large_population_soft_stops_gracefully() {
+        // Issue #49 scenario A: very few features (3) but a large requested
+        // population (1000). Only 2^3-1 = 7 distinct binary individuals exist,
+        // so clone removal shrinks the population to <= 7 and selection
+        // percentages floor to 0 parents -> soft stop, no panic.
+        let mut data = Data::specific_test(50, 3);
+        let mut param = create_test_params();
+        param.data.feature_maximal_adj_pvalue = 1.0;
+        param.general.language = "bin".to_string();
+        param.ga.population_size = 1000;
+        param.ga.select_elite_pct = 2.0;
+        param.ga.select_random_pct = 0.0;
+        param.ga.select_niche_pct = 0.0;
+        param.ga.min_epochs = 1;
+        param.ga.max_epochs = 3000;
+
+        init_capture_logger();
+
+        let running = Arc::new(AtomicBool::new(true));
+        let populations = ga(&mut data, &mut None, &mut None, &param, running);
+
+        assert!(
+            !populations.is_empty(),
+            "GA should return gracefully (no panic): few features, large population"
+        );
+        assert!(
+            !populations[populations.len() - 1].individuals.is_empty(),
+            "Final population should not be empty"
+        );
+
+        // Prove the run stopped via the graceful soft-stop path, not via
+        // max_epochs (3000) or max_age_best_model.
+        let logs = captured_logs();
+        assert!(
+            logs.contains("Stopping evolution gracefully"),
+            "Expected the soft-stop error in the logs, got:\n{}",
+            logs
+        );
+    }
+
+    #[test]
+    fn test_ga_many_features_small_population_soft_stops_gracefully() {
+        // Issue #49 scenario B: plenty of features (30) but a small population
+        // (< 100). floor(50 * 2%) = 1 parent -> below the 2 needed by
+        // crossover -> soft stop, no panic.
+        let mut data = Data::specific_test(50, 30);
+        let mut param = create_test_params();
+        param.data.feature_maximal_adj_pvalue = 1.0;
+        param.general.language = "bin".to_string();
+        param.ga.population_size = 50; // < 100 individuals
+        param.ga.select_elite_pct = 2.0; // floor(50 * 2%) = 1 parent
+        param.ga.select_random_pct = 0.0;
+        param.ga.select_niche_pct = 0.0;
+        param.ga.min_epochs = 1;
+        param.ga.max_epochs = 3000;
+
+        init_capture_logger();
+
+        let running = Arc::new(AtomicBool::new(true));
+        let populations = ga(&mut data, &mut None, &mut None, &param, running);
+
+        assert!(
+            !populations.is_empty(),
+            "GA should return gracefully (no panic): many features, small population"
+        );
+        assert!(
+            !populations[populations.len() - 1].individuals.is_empty(),
+            "Final population should not be empty"
+        );
+
+        let logs = captured_logs();
+        assert!(
+            logs.contains("Stopping evolution gracefully"),
+            "Expected the soft-stop error in the logs, got:\n{}",
+            logs
         );
     }
 }
