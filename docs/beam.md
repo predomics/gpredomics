@@ -96,7 +96,7 @@ When an OR language (`bin-or`, `ter-or`, `ratio-or`, see [individual.md](individ
 - as a new clause of its own (the same model the classic combination step would produce), or
 - inside an existing clause of the same sign whose size is below `max_clause_size` (0 = no limit).
 
-Children are generated for each requested OR language with the sign rules of its base language (Binary-OR takes positive features only, a Ternary-OR model without negative feature becomes Binary-OR, Ratio-OR needs both signs), then merged with the classic combinations of the level and deduplicated by hash before fitting. Selection (FBM or top percentage) then puts clause models and classic models in direct competition. The number of parents extended is capped so that the estimated number of children stays under `max_nb_of_models`. Clause models are scored on CPU: when an OR language is requested, `gpu: true` is ignored with a warning.
+Children are generated for each requested OR language with the sign rules of its base language (Binary-OR takes positive features only, a Ternary-OR model without negative feature becomes Binary-OR, Ratio-OR needs both signs), then merged with the classic combinations of the level and deduplicated (same hash, data type and language) before fitting. Selection (FBM or top percentage) then puts clause models and classic models in direct competition. The number of parents extended is capped so that the estimated number of children stays under `max_nb_of_models`. Clause models are scored on CPU: when an OR language is requested, `gpu: true` is ignored with a warning.
 
 ## Comparison with Other Algorithms
 

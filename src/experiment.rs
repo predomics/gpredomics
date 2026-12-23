@@ -770,7 +770,15 @@ impl Experiment {
         path: P,
     ) -> Result<Self, Box<dyn std::error::Error>> {
         let bytes = std::fs::read(path)?;
-        let experiment: Experiment = bincode::deserialize(&bytes)?;
+        // Bincode stores no field names: a file written by a version whose structures differ
+        // (for instance before `Individual.clauses` existed) cannot be decoded.
+        let experiment: Experiment = bincode::deserialize(&bytes).map_err(|e| {
+            format!(
+                "{} (a bincode experiment can only be reloaded by the gpredomics version that \
+                 saved it; save as .mp or .json to reload across versions)",
+                e
+            )
+        })?;
         Ok(experiment)
     }
 

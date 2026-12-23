@@ -24,7 +24,7 @@ general:
   n_model_to_display: 30                      # Number of models to display in the last generation (default 10, 0 means all models).
   display_colorful: true                      # Should the terminal results be colored to make them easier to read?
   keep_trace: true                            # Should every metrics be kept in memory.
-  #save_exp: exp.mp                           # Uncomment to save experiment in timestamp-save_exp, which can be reloaded with --load timestamp-save_exp. Extension should be .json, .mp/.msgpack or .bin
+  #save_exp: exp.mp                           # Uncomment to save experiment in timestamp-save_exp, which can be reloaded with --load timestamp-save_exp. Extension should be .json, .mp/.msgpack or .bin (.bin reloads only with the version that saved it)
 
 data:
   X: "samples/Qin2014/Xtrain.tsv"             # The features of the training dataset.
