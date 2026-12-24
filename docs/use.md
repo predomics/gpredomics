@@ -123,7 +123,7 @@ Three formats are supported:
 
 - **MessagePack** (`.mp`, `.msgpack`): Recommended. Compact, preserves precision, R and Rust compatible.
 - **JSON** (`.json`): Human-readable but may lose decimal precision.
-- **Bincode** (`.bin`, `.bincode`): Most compact, Rust-only.
+- **Bincode** (`.bin`, `.bincode`): Most compact, Rust-only. The format stores no field names, so a file can only be reloaded by the gpredomics version that saved it: experiments saved before the OR languages were added do not reload. Use MessagePack or JSON for anything you keep.
 
 If you provide a path without extension, gpredomics tries all formats when loading.
 
